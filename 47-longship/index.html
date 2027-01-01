@@ -1,0 +1,819 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LONGSHIP — LMB port oars, RMB starboard. Row on the drum.</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#05080c;color:#eee4d0;font-family:Georgia,'Times New Roman',serif;user-select:none}
+canvas{position:fixed;inset:0;display:block}
+#hud{position:fixed;inset:0;z-index:5;pointer-events:none}
+#hud div{position:absolute}
+#stage{left:16px;top:12px;font-size:15px;text-shadow:0 1px 3px #000}
+#hullbox{left:16px;top:38px;width:220px;height:14px;border:2px solid #9a8a6a;background:#2a1a10}
+#hull{left:0;top:0;height:100%;width:100%;background:#c0502a}
+#crew,#rhythm,#obj{left:16px;font-size:14px;text-shadow:0 1px 3px #000}
+#crew{top:60px}#rhythm{top:80px}#obj{top:100px}
+#beat{left:50%;bottom:90px;width:120px;height:120px;margin-left:-60px}
+.ring{left:0;top:0;width:120px;height:120px;border-radius:50%;box-sizing:border-box}
+#target{border:3px solid #ffcf6a;opacity:.8}
+#ring{border:4px solid #ffcf6a}
+#drum{right:30px;bottom:120px;width:44px;height:44px;border-radius:50%;background:radial-gradient(#ffb060,#5a2a10)}
+#banner{left:0;right:0;top:28%;text-align:center;font-size:40px;text-shadow:0 2px 8px #000;opacity:0;transition:opacity .3s}
+#banner small{display:block;font-size:18px;margin-top:6px}
+.pop{position:fixed;transform:translate(-50%,-50%);font-size:26px;font-weight:bold;text-shadow:0 2px 6px #000;pointer-events:none;animation:up .9s ease-out forwards;z-index:6;white-space:nowrap}
+.pop.good{color:#ffe07a}.pop.bad{color:#ff6a4a}.pop.info{color:#9fd8ff;font-size:20px}
+@keyframes up{from{opacity:1;margin-top:0}to{opacity:0;margin-top:-60px}}
+.ov{position:fixed;inset:0;z-index:10;display:none;flex-direction:column;align-items:center;justify-content:center;text-align:center;background:rgba(6,12,20,.78);cursor:pointer}
+.ov.show{display:flex}
+.ov h1{font-size:64px;margin:0 0 10px;letter-spacing:6px}
+.ov p{font-size:20px;margin:8px}
+.ov .sub{opacity:.75;font-size:16px}
+</style>
+</head>
+<body>
+<div id="hud">
+  <div id="stage"></div>
+  <div id="hullbox"><div id="hull"></div></div>
+  <div id="crew"></div>
+  <div id="rhythm"></div>
+  <div id="obj"></div>
+  <div id="beat"><div class="ring" id="target"></div><div class="ring" id="ring"></div></div>
+  <div id="drum"></div>
+  <div id="banner"></div>
+</div>
+<div id="title" class="ov show">
+  <h1>LONGSHIP</h1>
+  <p>LMB port oars, RMB starboard. Row on the drum.</p>
+  <p class="sub">Click or press Space to start · A / D also row · hold S to backwater</p>
+  <p class="sub" id="best"></p>
+</div>
+<div id="pause" class="ov"><h1>PAUSED</h1><p>Click or press Esc to resume</p></div>
+<div id="end" class="ov"><h1>HOME AT DAWN</h1><div id="stats" class="sub" style="font-size:20px;line-height:1.7"></div><p class="sub">Press R to replay</p></div>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.185.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+
+const TAU = Math.PI * 2, PAIR_WIN = 0.12, PERFECT_WIN = 0.12, LIM = 132, GATE_TIME = 150;
+const $ = id => document.getElementById(id);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const rnd = (a, b) => a + Math.random() * (b - a);
+const wrap = a => ((a + Math.PI) % TAU + TAU) % TAU - Math.PI;
+const hd = (dx, dz) => Math.atan2(dx, dz); // heading h => forward (sin h, cos h)
+const fmt = s => Math.floor(s / 60) + ':' + (s % 60).toFixed(1).padStart(4, '0');
+
+const TYPES = {
+  player:  { hp: 100, R: 2.2, maxV: 14, len: 12, wid: 2.4, hull: 0x6d4424, trim: 0xd9a441, oars: 8, turn: 0 },
+  skiff:   { hp: 10,  R: 1.4, maxV: 10, len: 5.5, wid: 1.6, hull: 0x4a3020, trim: 0xb23b22, oars: 3, turn: 1.6 },
+  warship: { hp: 30,  R: 2.3, maxV: 9,  len: 12, wid: 2.4, hull: 0x2e3138, trim: 0xb23b22, oars: 8, turn: 0.8 },
+  archer:  { hp: 24,  R: 2.3, maxV: 8,  len: 11, wid: 2.2, hull: 0x3b3a2c, trim: 0x7a8a98, oars: 6, turn: 0.9 },
+  dragon:  { hp: 3,   R: 4.4, maxV: 5,  len: 22, wid: 4.6, hull: 0x262a31, trim: 0x9aa3ad, oars: 10, turn: 0.35 }
+};
+const STAGES = [
+  { name: 'Fjord', sub: 'Row through six buoy gates before the timer.' },
+  { name: 'Skiffs', sub: 'A raid of fragile skiffs. Ram their sides.' },
+  { name: 'Skerries', sub: 'Rocks and fog. Mind the warships.' },
+  { name: 'Arrows', sub: 'Watch the red rings. Arrows land in 1.2s.' },
+  { name: 'The Iron Dragon', sub: 'Rake both oar banks, then ram its side three times.' }
+];
+const ENV = [
+  { bg: 0x4a6073, near: 40, far: 170, light: 1 },
+  { bg: 0x4a6073, near: 40, far: 170, light: 1 },
+  { bg: 0x6e7d86, near: 16, far: 95, light: 0.9 },
+  { bg: 0x4a6073, near: 40, far: 170, light: 1 },
+  { bg: 0x0c1320, near: 30, far: 140, light: 0.35 }
+];
+const SPAWNS = [
+  [],
+  [['skiff', 0], ['skiff', 2], ['skiff', 4], ['skiff', 6], ['skiff', 8], ['skiff', 10], ['skiff', 12]],
+  [['skiff', 2], ['warship', 4], ['skiff', 9], ['warship', 16], ['skiff', 20]],
+  [['archer', 0], ['warship', 4], ['archer', 10], ['warship', 18]],
+  [['skiff', 0], ['dragon', 4], ['skiff', 14]]
+];
+const ROCKS = [0, 8, 34, 12, 10];
+const GATES = [[0, 40], [22, 78], [-14, 116], [18, 160], [-24, 200], [0, 245]];
+const NIGHT = new THREE.Color(0x0c1320), DAWN = new THREE.Color(0xf2a86b);
+
+// ---------- audio (WebAudio synth)
+let AC = null, OUT = null, NZ = null;
+function initAudio() {
+  if (AC) return;
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    OUT = AC.createGain(); OUT.gain.value = 0.6; OUT.connect(AC.destination);
+    NZ = AC.createBuffer(1, AC.sampleRate, AC.sampleRate);
+    const d = NZ.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  } catch (e) { AC = null; }
+}
+function tone(type, f0, f1, dur, vol, del) {
+  if (!AC) return;
+  try {
+    const t = AC.currentTime + (del || 0), o = AC.createOscillator(), g = AC.createGain();
+    o.type = type; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g).connect(OUT); o.start(t); o.stop(t + dur + 0.05);
+  } catch (e) { /* audio is optional */ }
+}
+function noise(f, q, type, dur, vol, del) {
+  if (!AC) return;
+  try {
+    const t = AC.currentTime + (del || 0), s = AC.createBufferSource(), fl = AC.createBiquadFilter(), g = AC.createGain();
+    s.buffer = NZ; fl.type = type; fl.frequency.value = f; fl.Q.value = q;
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    s.connect(fl).connect(g).connect(OUT); s.start(t, Math.random() * 0.5); s.stop(t + dur + 0.05);
+  } catch (e) { /* audio is optional */ }
+}
+const SFX = {
+  oar: (side, p) => { noise(420 + p * 380, 1.4, 'bandpass', 0.2, 0.35); tone('sine', 150 + p * 90, 70, 0.16, 0.22); },
+  drum: () => tone('sine', 120, 42, 0.3, 0.9),
+  hey: () => { tone('sawtooth', 230, 160, 0.42, 0.16); noise(900, 2.5, 'bandpass', 0.35, 0.12); },
+  chime: () => { tone('sine', 660, 880, 0.3, 0.25); tone('sine', 990, 990, 0.35, 0.12, 0.08); },
+  crunch: v => { const k = clamp(v, 0.3, 1); noise(240, 0.7, 'lowpass', 0.55, k); tone('square', 95, 35, 0.4, 0.3 * k); },
+  splinter: () => noise(3200, 1.2, 'highpass', 0.3, 0.35),
+  splash: () => noise(1500, 0.8, 'highpass', 0.4, 0.25),
+  rake: () => noise(1700, 3, 'bandpass', 0.5, 0.3),
+  arrow: () => noise(2600, 0.9, 'highpass', 0.5, 0.18),
+  thud: () => tone('sine', 80, 40, 0.3, 0.6),
+  sink: () => { tone('triangle', 200, 40, 1.3, 0.3); noise(300, 0.6, 'lowpass', 1.2, 0.3); },
+  win: () => { tone('triangle', 330, 660, 0.5, 0.3); tone('triangle', 495, 990, 0.7, 0.25, 0.15); }
+};
+
+// ---------- renderer / scene
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x4a6073);
+scene.fog = new THREE.Fog(0x4a6073, 40, 170);
+const cam = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 600);
+const hemi = new THREE.HemisphereLight(0xcfe3ee, 0x1a2530, 1);
+const sun = new THREE.DirectionalLight(0xffe2b0, 1.2);
+sun.position.set(-40, 60, 30);
+scene.add(hemi, sun);
+const M = (c, o) => new THREE.MeshLambertMaterial(Object.assign({ color: c }, o || {}));
+
+const wGeo = new THREE.PlaneGeometry(900, 900, 60, 60);
+wGeo.rotateX(-Math.PI / 2);
+const wPos = wGeo.attributes.position, wBase = wPos.array.slice();
+scene.add(new THREE.Mesh(wGeo, M(0x1c3c4c)));
+function animWater(t) {
+  const a = wPos.array;
+  for (let i = 0; i < wPos.count; i++) {
+    const x = wBase[i * 3], z = wBase[i * 3 + 2];
+    a[i * 3 + 1] = Math.sin(x * 0.05 + t * 1.1) * 0.35 + Math.cos(z * 0.07 + t * 0.8) * 0.3 + Math.sin((x + z) * 0.13 + t * 2) * 0.12;
+  }
+  wPos.needsUpdate = true;
+}
+const cliffMat = M(0x5a5e66, { flatShading: true });
+for (let i = 0; i < 40; i++) {
+  const a = i / 40 * TAU, r = 150 + rnd(-4, 4);
+  const c = new THREE.Mesh(new THREE.BoxGeometry(rnd(14, 22), rnd(18, 34), rnd(14, 20)), cliffMat);
+  c.position.set(Math.sin(a) * r, 5, Math.cos(a) * r);
+  c.rotation.y = a;
+  scene.add(c);
+}
+
+// particles: pooled cubes
+const PM = {
+  foam: new THREE.MeshBasicMaterial({ color: 0xe6f3ff }),
+  wood: M(0x8a5a2b),
+  fire: new THREE.MeshBasicMaterial({ color: 0xff7a22 })
+};
+const PG = new THREE.BoxGeometry(1, 1, 1);
+const pool = [];
+for (let i = 0; i < 240; i++) {
+  const m = new THREE.Mesh(PG, PM.foam); m.visible = false; scene.add(m);
+  pool.push({ m, vx: 0, vy: 0, vz: 0, life: 0, max: 1, sz: 0.3 });
+}
+let pIdx = 0;
+function burst(x, y, z, n, mat, spd, up, life, sz) {
+  for (let i = 0; i < n; i++) {
+    const p = pool[pIdx]; pIdx = (pIdx + 1) % pool.length;
+    const a = Math.random() * TAU, s = Math.random() * spd;
+    p.vx = Math.cos(a) * s; p.vz = Math.sin(a) * s; p.vy = Math.random() * up;
+    p.m.position.set(x, y, z); p.m.material = mat; p.m.visible = true;
+    p.max = p.life = life * rnd(0.6, 1.2); p.sz = sz || 0.3;
+  }
+}
+function updParticles(dt) {
+  for (const p of pool) {
+    if (p.life <= 0) continue;
+    p.life -= dt;
+    if (p.life <= 0) { p.m.visible = false; continue; }
+    const m = p.m;
+    p.vy -= 9.8 * dt;
+    m.position.x += p.vx * dt; m.position.z += p.vz * dt; m.position.y += p.vy * dt;
+    if (m.position.y < 0) { m.position.y = 0; p.vy = 0; p.vx *= 0.8; p.vz *= 0.8; }
+    m.scale.setScalar(p.sz * (0.4 + 0.6 * p.life / p.max));
+    m.rotation.x += dt * 6;
+  }
+}
+function popup(text, cls) {
+  const d = document.createElement('div');
+  d.className = 'pop ' + (cls || 'good');
+  d.textContent = text;
+  d.style.left = (50 + rnd(-14, 14)) + '%';
+  d.style.top = (40 + rnd(-8, 4)) + '%';
+  document.body.appendChild(d);
+  setTimeout(() => d.remove(), 950);
+}
+function banner(text, ms, sub) {
+  const b = $('banner');
+  b.innerHTML = '<div>' + text + '</div><small>' + (sub || '') + '</small>';
+  b.style.opacity = 1;
+  clearTimeout(banner.t);
+  banner.t = setTimeout(() => { b.style.opacity = 0; }, ms || 2200);
+}
+
+// ---------- state
+const G = {
+  state: 'title', stage: 1, p: null, en: [], debris: [], volleys: [], rocks: [], gates: [], wrecks: [], objs: [], spawnQ: [],
+  mt: 0, lastBeat: 0, nextBeat: 0.75, interval: 0.75, rhythm: 1, streak: 0, pend: null, oarT: [1, 1], crew: 0,
+  strokes: 0, perfects: 0, rams: 0, rakes: 0, kills: 0, deaths: 0, time: 0, stageT: 0, sim: 0,
+  hitstop: 0, shake: 0, flash: 0, gatesPassed: 0, wt: 0, clearT: 0, deadT: 0, endT: 0, keyS: false
+};
+window.G = G;
+const addObj = o => { scene.add(o); G.objs.push(o); return o; };
+function clearWorld() {
+  for (const o of G.objs) scene.remove(o);
+  G.objs = []; G.en = []; G.debris = []; G.volleys = []; G.rocks = []; G.gates = []; G.wrecks = []; G.pend = null;
+}
+
+// ---------- ships
+function buildShip(T) {
+  const g = new THREE.Group(), hw = T.wid / 2, hl = T.len / 2;
+  const hull = new THREE.Mesh(new THREE.BoxGeometry(T.wid, 1, T.len), M(T.hull)); hull.position.y = 0.3; g.add(hull);
+  const bow = new THREE.Mesh(new THREE.BoxGeometry(T.wid * 0.8, T.wid * 1.3, 1.8), M(T.trim));
+  bow.position.set(0, 1.1, hl + 0.3); bow.rotation.x = -0.6; g.add(bow);
+  const stern = new THREE.Mesh(new THREE.BoxGeometry(T.wid * 0.8, 1.6, 1.2), M(T.trim));
+  stern.position.set(0, 0.9, -hl - 0.1); g.add(stern);
+  const mast = new THREE.Mesh(new THREE.BoxGeometry(0.2, 7, 0.2), M(0x3a2a1a)); mast.position.set(0, 4, 0.5); g.add(mast);
+  const sail = new THREE.Mesh(new THREE.PlaneGeometry(T.wid * 1.7, 4), M(0xe9dcc0, { side: THREE.DoubleSide, transparent: true, opacity: 0.45, depthWrite: false }));
+  sail.position.set(0, 5.4, 0.5); g.add(sail);
+  const oars = [[], []], sp = (T.len - 2) / (T.oars - 1), shaft = new THREE.BoxGeometry(2.6, 0.08, 0.08), oarM = M(0x8a6a44);
+  for (let side = 0; side < 2; side++) {
+    const sx = side === 0 ? hw : -hw, out = side === 0 ? 1.3 : -1.3; // side 0 = port = local +x
+    for (let i = 0; i < T.oars; i++) {
+      const piv = new THREE.Group(); piv.position.set(sx, 0.9, -hl + 1 + i * sp);
+      const sh = new THREE.Mesh(shaft, oarM); sh.position.x = out; piv.add(sh);
+      g.add(piv); oars[side].push(piv);
+    }
+  }
+  const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 0.35, 10), M(0x7a2a1a, { emissive: 0x000000 }));
+  drum.position.set(0, 1.9, -hl + 0.4); g.add(drum);
+  return { g, oars, drum };
+}
+function makeShip(type, x, z, h) {
+  const T = TYPES[type], b = buildShip(T);
+  const s = { type, T, g: b.g, oars: b.oars, drum: b.drum, x, z, h, v: 0, w: 0, hp: T.hp, R: T.R,
+    brk: [0, 0], rp: 0, re: 0, cd: 0, ph: 0, lift: 0, ai: 2, mode: 'orbit', fire: 2.5, dead: false };
+  scene.add(b.g); G.objs.push(b.g);
+  return s;
+}
+function shipVisual(s, dt, anim) {
+  const g = s.g;
+  s.lift = Math.max(0, s.lift - dt * 3);
+  g.rotation.order = 'YXZ';
+  g.position.set(s.x, Math.sin(G.wt * 1.6 + s.x * 0.3 + s.z * 0.2) * 0.18, s.z);
+  g.rotation.set(-0.07 * s.lift, s.h, clamp(s.w * 0.06, -0.12, 0.12));
+  for (let side = 0; side < 2; side++) {
+    const broke = s.brk[side] > G.sim;
+    const sw = anim && anim[side] < 0.45 ? Math.sin(anim[side] / 0.45 * Math.PI) * 0.9 : Math.sin(s.ph + side) * 0.25;
+    for (const pv of s.oars[side]) {
+      pv.rotation.y = sw * (side ? -1 : 1);
+      pv.rotation.z = broke ? (side ? -1 : 1) * 1.1 : 0;
+    }
+  }
+  s.ph += dt * (1.5 + Math.abs(s.v) * 0.6);
+}
+
+// ---------- world pieces
+const rockGeo = new THREE.DodecahedronGeometry(1, 0);
+function placeRocks(n) {
+  let tries = 0;
+  while (G.rocks.length < n && tries++ < 600) {
+    const a = rnd(0, TAU), r = rnd(22, 118), x = Math.sin(a) * r, z = Math.cos(a) * r, rr = rnd(1.6, 3.6);
+    if (G.rocks.some(k => Math.hypot(k.x - x, k.z - z) < k.r + rr + 8)) continue;
+    G.rocks.push({ x, z, r: rr });
+    const m = addObj(new THREE.Mesh(rockGeo, M(0x6b6f74, { flatShading: true })));
+    m.scale.set(rr, rr * 0.6, rr); m.position.set(x, rr * 0.2, z); m.rotation.set(rnd(0, 3), rnd(0, 3), 0);
+  }
+}
+function placeWrecks() {
+  for (let i = 0; i < 7; i++) {
+    const a = rnd(0, TAU), r = rnd(30, 100), x = Math.sin(a) * r, z = Math.cos(a) * r;
+    const m = addObj(new THREE.Mesh(new THREE.BoxGeometry(3, 1.2, 6), M(0x2a1a10, { emissive: 0xff4a10, emissiveIntensity: 0.5 })));
+    m.position.set(x, 0.4, z); m.rotation.y = rnd(0, TAU);
+    G.rocks.push({ x, z, r: 2.2 }); G.wrecks.push({ x, z, t: 0 });
+  }
+}
+function buildGates() {
+  const bm = M(0xf0c020), rm = M(0xd03020);
+  for (const [x, z] of GATES) {
+    for (const s of [-4, 4]) {
+      const b = addObj(new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.5, 1.8, 8), s < 0 ? rm : bm));
+      b.position.set(x + s, 0.6, z);
+    }
+    G.gates.push({ x, z, done: false });
+  }
+}
+const shadowGeo = new THREE.RingGeometry(2.4, 3.1, 28); shadowGeo.rotateX(-Math.PI / 2);
+const shadowMat = new THREE.MeshBasicMaterial({ color: 0xff3a22, transparent: true, opacity: 0.6, depthWrite: false });
+function volley(x, z) {
+  const m = addObj(new THREE.Mesh(shadowGeo, shadowMat));
+  m.position.set(x, 0.15, z);
+  G.volleys.push({ x, z, t: 1.2, m });
+}
+
+// ---------- beat
+function beatErr(t) { return Math.min(Math.abs(t - G.lastBeat), Math.abs(G.nextBeat - t)); }
+function beatTick() {
+  while (G.mt >= G.nextBeat) {
+    G.lastBeat = G.nextBeat; G.nextBeat += G.interval;
+    G.flash = 1; SFX.drum();
+  }
+}
+
+// ---------- player input
+function press(side) {
+  if (G.state !== 'play') return;
+  const now = G.mt;
+  G.oarT[side] = 0;
+  if (G.pend) {
+    if (G.pend.side !== side && now - G.pend.t <= PAIR_WIN) {
+      const q = G.pend; G.pend = null;
+      resolveStroke('pair', q.t, now, -1);
+      return;
+    }
+    const q = G.pend; G.pend = null;
+    resolveStroke('single', q.t, q.t, q.side);
+  }
+  G.pend = { side, t: now };
+}
+function resolveStroke(kind, t1, t2, side) {
+  const P = G.p, perfect = beatErr(kind === 'pair' ? (t1 + t2) / 2 : t1) <= PERFECT_WIN;
+  const crew = 1 - 0.1 * G.crew, om = s => P.brk[s] > G.sim ? 0.5 : 1;
+  G.strokes++; if (perfect) G.perfects++;
+  if (kind === 'pair') {
+    const m = crew * (om(0) + om(1)) / 2;
+    P.v += (perfect ? 2.5 : 1.2) * m;
+    P.lift = 1;
+    strokeFx(0); strokeFx(1);
+    SFX.oar(0, perfect ? 1 : 0.4); SFX.oar(1, perfect ? 1 : 0.4);
+    const c = Math.cos(P.h), s = Math.sin(P.h);
+    burst(P.x - s * 6, 0.3, P.z - c * 6, perfect ? 14 : 8, PM.foam, 3, 2, 0.9, 0.35);
+    G.oarT[0] = 0; G.oarT[1] = 0;
+  } else {
+    const mult = perfect ? 1 : 0.6, m = crew * om(side) * mult;
+    P.w += (side === 0 ? -0.35 : 0.35) * m;
+    P.v += 0.6 * m;
+    P.lift = Math.max(P.lift, 0.5);
+    strokeFx(side); SFX.oar(side, perfect ? 1 : 0.4);
+  }
+  if (perfect) {
+    G.streak++;
+    SFX.hey();
+    popup('HEAVE!', 'good');
+    if (G.streak >= 4 && G.rhythm !== 2) { G.rhythm = 2; G.interval = 0.6; popup('BATTLE RHYTHM', 'info'); }
+  } else {
+    G.streak = 0;
+    if (G.rhythm === 2) { G.rhythm = 1; G.interval = 0.75; popup('BACK TO 80 BPM', 'bad'); }
+    else popup('off beat', 'info');
+  }
+}
+function strokeFx(side) {
+  const P = G.p, hw = P.T.wid / 2, lx = (side === 0 ? 1 : -1) * (hw + 1.6), lz = rnd(-4, 4);
+  const c = Math.cos(P.h), s = Math.sin(P.h);
+  burst(P.x + lx * c + lz * s, 0.2, P.z - lx * s + lz * c, 7, PM.foam, 2.2, 2.5, 0.6, 0.3);
+  SFX.splash();
+}
+
+// ---------- physics helpers
+function shake(a) { G.shake = Math.min(1.5, Math.max(G.shake, a)); }
+function hurt(amt, why) {
+  if (G.state !== 'play') return;
+  const P = G.p; P.hp -= amt;
+  popup('-' + Math.round(amt), 'bad');
+  if (P.hp <= 0) { P.hp = 0; die(why); }
+}
+function die(why) {
+  if (G.state !== 'play') return;
+  G.state = 'dead'; G.deadT = 0.9; G.deaths++;
+  SFX.sink(); shake(0.8);
+  banner('WRECKED: ' + why, 850);
+}
+function edgeCheck(s) {
+  const r = Math.hypot(s.x, s.z);
+  if (r > LIM) {
+    const k = LIM / r; s.x *= k; s.z *= k;
+    const sp = Math.abs(s.v); s.v *= -0.3;
+    if (s === G.p && sp > 1.5) { hurt(sp * 1.2, 'the cliffs'); shake(0.4); SFX.crunch(sp / 12); }
+  }
+}
+function rockHit(s) {
+  for (const k of G.rocks) {
+    const dx = s.x - k.x, dz = s.z - k.z, d = Math.hypot(dx, dz), min = k.r * 0.9 + s.R;
+    if (d >= min || d < 1e-3) continue;
+    const nx = dx / d, nz = dz / d;
+    s.x = k.x + nx * min; s.z = k.z + nz * min;
+    const sp = Math.abs(s.v);
+    s.v *= -0.3;
+    s.w += clamp(Math.cos(s.h) * nx - Math.sin(s.h) * nz, -1, 1) * Math.min(1, sp / 8) * 0.9;
+    if (s === G.p && sp > 1.5 && s.cd <= 0) {
+      s.cd = 0.5;
+      hurt(sp * 1.5, 'the rocks');
+      shake(0.35 + sp * 0.02); SFX.splinter();
+      burst(s.x + nx * s.R, 1, s.z + nz * s.R, 10, PM.wood, 5, 5, 0.8, 0.3);
+    }
+  }
+}
+function impact(E, spd, text, big) {
+  const P = G.p, mx = (P.x + E.x) / 2, mz = (P.z + E.z) / 2;
+  burst(mx, 1, mz, 14, PM.wood, 6, 6, 0.9, 0.3);
+  burst(mx, 0.6, mz, 10, PM.foam, 5, 3, 0.7, 0.35);
+  shake(Math.min(1, 0.3 + spd * 0.04));
+  if (big) { G.hitstop = Math.max(G.hitstop, 0.07); SFX.crunch(spd / 12); SFX.splinter(); }
+  else SFX.thud();
+  popup(text, big ? 'good' : 'info');
+}
+function killShip(e) {
+  if (e.dead) return;
+  e.dead = true; G.kills++;
+  const i = G.en.indexOf(e); if (i >= 0) G.en.splice(i, 1);
+  G.hitstop = Math.max(G.hitstop, 0.08); shake(0.9);
+  burst(e.x, 1, e.z, 24, PM.wood, 8, 7, 1.2, 0.35);
+  burst(e.x, 0.5, e.z, 24, PM.foam, 6, 4, 1, 0.4);
+  SFX.sink();
+  popup(e.type === 'skiff' ? 'SUNK' : 'BROKEN IN TWO', 'good');
+  if (e.type === 'skiff') {
+    G.debris.push({ g: e.g, t: 0, dir: Math.random() < 0.5 ? -1 : 1 });
+  } else {
+    scene.remove(e.g);
+    for (const side of [-1, 1]) {
+      const c = e.g.clone();
+      c.rotation.order = 'YXZ'; c.rotation.set(0, e.h, 0); c.scale.z = 0.5;
+      c.position.set(e.x + Math.sin(e.h) * side * e.T.len / 4, 0, e.z + Math.cos(e.h) * side * e.T.len / 4);
+      scene.add(c); G.objs.push(c);
+      G.debris.push({ g: c, t: 0, dir: side });
+    }
+  }
+}
+function updDebris(dt) {
+  for (let i = G.debris.length - 1; i >= 0; i--) {
+    const d = G.debris[i];
+    d.t += dt;
+    d.g.rotation.z = d.dir * Math.min(0.9, d.t * 0.6);
+    d.g.position.y = -Math.min(3, d.t * 0.9);
+    if (d.t > 2.8) { scene.remove(d.g); G.debris.splice(i, 1); }
+  }
+}
+
+// ---------- enemies
+function spawnEnemy(type) {
+  const P = G.p, a = P.h + rnd(-1.1, 1.1), r = type === 'dragon' ? 80 : rnd(55, 70);
+  const x = P.x + Math.sin(a) * r, z = P.z + Math.cos(a) * r;
+  const e = makeShip(type, x, z, hd(P.x - x, P.z - z));
+  e.ai = 2; e.fire = 2; G.en.push(e);
+}
+function aiEnemy(e, dt) {
+  const P = G.p, T = e.T, dx = P.x - e.x, dz = P.z - e.z, d = Math.hypot(dx, dz);
+  const lead = Math.min(2, d / (T.maxV + 1));
+  const ix = P.x + Math.sin(P.h) * P.v * lead, iz = P.z + Math.cos(P.h) * P.v * lead;
+  let want = hd(dx, dz);
+  if (e.type === 'skiff' || e.type === 'dragon') {
+    want = hd(ix - e.x, iz - e.z);
+  } else if (e.type === 'warship') {
+    e.ai -= dt;
+    if (e.mode === 'orbit') {
+      const phi = Math.atan2(e.z - P.z, e.x - P.x) + 0.5;
+      want = hd(P.x + Math.cos(phi) * 16 - e.x, P.z + Math.sin(phi) * 16 - e.z);
+      if (e.ai <= 0 && d < 26) { e.mode = 'charge'; e.ai = 3.5; }
+    } else {
+      want = hd(ix - e.x, iz - e.z);
+      if (e.ai <= 0 || d < 4) { e.mode = 'orbit'; e.ai = 3; }
+    }
+  } else if (e.type === 'archer') {
+    if (d < 20) want = hd(-dx, -dz);
+    else if (d > 30) want = hd(dx, dz);
+    else want = hd(-dz, dx);
+    e.fire -= dt;
+    if (e.fire <= 0 && d < 75) {
+      e.fire = 3.4;
+      volley(P.x + Math.sin(P.h) * P.v + rnd(-1.5, 1.5), P.z + Math.cos(P.h) * P.v + rnd(-1.5, 1.5));
+    }
+  }
+  const nb = (e.brk[0] > G.sim ? 1 : 0) + (e.brk[1] > G.sim ? 1 : 0);
+  let tv = T.maxV, tw = clamp(wrap(want - e.h) * 2, -T.turn, T.turn);
+  if (nb === 2) { tv = 0; tw = 0; }
+  else if (nb === 1) { tv = 2.5; tw = e.brk[0] > G.sim ? -0.6 : 0.6; }
+  e.w += (tw - e.w) * Math.min(1, 4 * dt);
+  e.v += clamp(tv - e.v, -3 * dt, 3 * dt);
+}
+function pairCollide(E) {
+  const P = G.p;
+  if (E.dead) return;
+  const dx = E.x - P.x, dz = E.z - P.z, d = Math.hypot(dx, dz), min = P.R + E.R;
+  if (d >= min || d < 1e-3) return;
+  const nx = dx / d, nz = dz / d, ov = (min - d) / 2;
+  P.x -= nx * ov; P.z -= nz * ov; E.x += nx * ov; E.z += nz * ov;
+  const pS = Math.sin(P.h), pC = Math.cos(P.h), eS = Math.sin(E.h), eC = Math.cos(E.h);
+  const pApp = (pS * P.v) * nx + (pC * P.v) * nz;      // > 0: player moving into enemy
+  const eApp = -((eS * E.v) * nx + (eC * E.v) * nz);   // > 0: enemy moving into player
+  if (pApp > 1 && E.rp <= 0) {
+    E.rp = 0.7;
+    const spd = Math.abs(P.v), af = 0.3 + 0.7 * (1 - Math.abs(nx * eS + nz * eC));
+    const front = -nx * eS - nz * eC > 0.6; // player is at the enemy's bow
+    if (E.type === 'dragon' && front) {
+      hurt(spd * af * 2.2, 'the iron prow');
+      shake(0.5); SFX.thud();
+    } else if (E.type === 'dragon') {
+      if (E.brk[0] > G.sim && E.brk[1] > G.sim) {
+        if (spd * af >= 5) {
+          E.hp--; G.rams++;
+          impact(E, spd, 'SIDE RAM ' + (3 - E.hp) + '/3', true);
+          if (E.hp <= 0) killShip(E);
+        } else popup('TOO WEAK', 'info');
+      } else impact(E, spd, 'STILL AFLOAT', false);
+    } else {
+      E.hp -= spd * af * 2.5; G.rams++;
+      impact(E, spd, 'RAM!', true);
+      if (E.hp <= 0) killShip(E);
+    }
+    P.v *= 0.35;
+  }
+  if (eApp > 1 && E.re <= 0 && !E.dead) {
+    E.re = 0.7;
+    const spd = Math.abs(E.v), af = 0.3 + 0.7 * (1 - Math.abs(nx * pS + nz * pC));
+    hurt(spd * af * 1.4, E.type === 'dragon' ? 'the iron dragon' : 'a ram');
+    G.hitstop = Math.max(G.hitstop, 0.07);
+    shake(0.4 + spd * 0.02); SFX.crunch(spd / 12);
+    burst(P.x + nx * P.R, 1, P.z + nz * P.R, 10, PM.wood, 5, 5, 0.8, 0.3);
+    E.v *= 0.5;
+  }
+}
+function rakeCheck() {
+  const P = G.p, pS = Math.sin(P.h), pC = Math.cos(P.h);
+  for (const e of G.en) {
+    if (P.v > 7) {
+      const rx = P.x - e.x, rz = P.z - e.z;
+      const along = rx * Math.sin(e.h) + rz * Math.cos(e.h), lat = -rx * Math.cos(e.h) + rz * Math.sin(e.h);
+      if (Math.abs(along) < e.T.len / 2 && Math.abs(lat) > 2 && Math.abs(lat) < 4.6) {
+        const sd = lat > 0 ? 1 : 0;
+        if (e.brk[sd] <= G.sim) {
+          e.brk[sd] = e.type === 'dragon' ? Infinity : G.sim + 6;
+          G.rakes++; SFX.rake(); shake(0.3);
+          popup('OARS SNAPPED', 'good');
+        }
+      }
+    }
+    if (Math.abs(e.v) > 7) {
+      const rx = e.x - P.x, rz = e.z - P.z;
+      const along = rx * pS + rz * pC, lat = -rx * pC + rz * pS;
+      if (Math.abs(along) < P.T.len / 2 && Math.abs(lat) > 2 && Math.abs(lat) < 4.6) {
+        const sd = lat > 0 ? 1 : 0;
+        if (P.brk[sd] <= G.sim) { P.brk[sd] = G.sim + 5; SFX.rake(); shake(0.3); popup('OUR OARS!', 'bad'); }
+      }
+    }
+  }
+}
+function volleys(dt) {
+  for (let i = G.volleys.length - 1; i >= 0; i--) {
+    const v = G.volleys[i];
+    v.t -= dt;
+    if (v.t > 0) continue;
+    G.volleys.splice(i, 1); v.m.visible = false;
+    SFX.arrow(); burst(v.x, 0.5, v.z, 14, PM.wood, 5, 4, 0.8, 0.2);
+    const P = G.p;
+    if (Math.hypot(P.x - v.x, P.z - v.z) < 3.1) {
+      G.crew = Math.min(4, G.crew + 1);
+      popup('CREW HIT', 'bad'); shake(0.3); SFX.thud();
+    }
+  }
+}
+
+// ---------- simulation
+function simulate(dt, st) {
+  const P = G.p;
+  G.sim += dt;
+  if (st === 'play') { G.time += dt; G.stageT += dt; }
+  const maxV = G.rhythm === 2 ? 18 : 14;
+  if (st === 'play' && G.keyS && P.v > 0) P.v = Math.max(0, P.v - 3 * dt);
+  P.v -= P.v * 0.35 * dt;
+  if (P.v > maxV) P.v = maxV;
+  if (st === 'ending' && P.v < 5) P.v = 5;
+  P.w *= Math.exp(-1.5 * dt);
+  P.h += P.w * dt;
+  P.x += Math.sin(P.h) * P.v * dt; P.z += Math.cos(P.h) * P.v * dt;
+  P.cd = Math.max(0, P.cd - dt);
+  edgeCheck(P); rockHit(P);
+  if (st !== 'play') return;
+  for (const e of G.en.slice()) {
+    aiEnemy(e, dt);
+    e.rp -= dt; e.re -= dt;
+    e.h += e.w * dt;
+    e.x += Math.sin(e.h) * e.v * dt; e.z += Math.cos(e.h) * e.v * dt;
+    edgeCheck(e); rockHit(e);
+  }
+  for (const e of G.en.slice()) pairCollide(e);
+  rakeCheck();
+  volleys(dt);
+  for (const g of G.gates) {
+    if (!g.done && Math.hypot(P.x - g.x, P.z - g.z) < 6) {
+      g.done = true; G.gatesPassed++; SFX.chime();
+      popup('GATE ' + G.gatesPassed + '/' + GATES.length, 'good');
+    }
+  }
+  while (G.spawnQ.length && G.spawnQ[0][1] <= G.stageT) spawnEnemy(G.spawnQ.shift()[0]);
+  if (G.stage === 1) {
+    if (G.gatesPassed >= GATES.length) clearStage();
+    else if (G.stageT > GATE_TIME) die('out of time');
+  } else if (G.spawnQ.length === 0 && G.en.length === 0) clearStage();
+}
+function clearStage() {
+  if (G.state !== 'play') return;
+  G.state = 'clear'; G.clearT = 2.4;
+  SFX.win();
+  banner('STAGE CLEAR: ' + STAGES[G.stage - 1].name.toUpperCase(), 2300);
+}
+function loadStage(n, quiet) {
+  clearWorld();
+  G.stage = n;
+  const E = ENV[n - 1];
+  scene.background.set(E.bg); scene.fog.color.set(E.bg);
+  scene.fog.near = E.near; scene.fog.far = E.far;
+  hemi.intensity = E.light; sun.intensity = 1.2 * E.light;
+  G.p = makeShip('player', 0, 0, 0);
+  G.state = 'play'; G.stageT = 0; G.crew = 0; G.streak = 0; G.rhythm = 1; G.interval = 0.75;
+  G.pend = null; G.oarT = [1, 1]; G.spawnQ = SPAWNS[n - 1].slice(); G.gatesPassed = 0;
+  G.clearT = 0; G.deadT = 0; G.shake = 0;
+  if (n === 1) buildGates();
+  placeRocks(ROCKS[n - 1]);
+  if (n === 5) placeWrecks();
+  if (!quiet) banner(STAGES[n - 1].name, 3000, STAGES[n - 1].sub);
+}
+function endingStart() {
+  G.state = 'ending'; G.endT = 0; G.p.v = 5;
+  SFX.win();
+  banner('HOME AT DAWN', 3000);
+}
+function showEnd() {
+  G.state = 'end';
+  const pct = G.strokes ? Math.round(G.perfects / G.strokes * 100) : 0;
+  let best = NaN;
+  try { best = parseFloat(localStorage.getItem('longship_best')); } catch (e) { /* storage optional */ }
+  if (!(best > 0) || G.time < best) {
+    best = G.time;
+    try { localStorage.setItem('longship_best', String(G.time)); } catch (e) { /* storage optional */ }
+  }
+  $('stats').innerHTML = 'Rams: ' + G.rams + ' · Oar rakes: ' + G.rakes + ' · Kills: ' + G.kills + '<br>' +
+    'Perfect strokes: ' + pct + '% · Deaths: ' + G.deaths + '<br>Time: ' + fmt(G.time) + ' · Best: ' + fmt(best);
+  $('end').classList.add('show');
+}
+function skipStage() {
+  if (G.state !== 'play' && G.state !== 'clear') return;
+  if (G.stage < 5) { loadStage(G.stage + 1); return; }
+  G.state = 'play';
+  G.spawnQ = [];
+  for (const e of G.en.slice()) killShip(e);
+  clearStage();
+}
+function setPause(on) {
+  if (on) { if (G.state !== 'play') return; G.state = 'pause'; $('pause').classList.add('show'); }
+  else { if (G.state !== 'pause') return; G.state = 'play'; $('pause').classList.remove('show'); }
+}
+function startRun() {
+  initAudio();
+  if (AC && AC.state === 'suspended') AC.resume();
+  $('title').classList.remove('show'); $('end').classList.remove('show'); $('pause').classList.remove('show');
+  G.rams = G.rakes = G.kills = G.strokes = G.perfects = G.deaths = 0; G.time = 0;
+  loadStage(1);
+}
+
+// ---------- step / camera / hud
+function updateCamera(dt) {
+  const P = G.p, k = 1 - Math.exp(-dt * 3.2);
+  camH += wrap(P.h - camH) * k;
+  const kp = 1 - Math.exp(-dt * 6);
+  camP.x += (P.x - Math.sin(camH) * 19 - camP.x) * kp;
+  camP.y += (11 - camP.y) * kp;
+  camP.z += (P.z - Math.cos(camH) * 19 - camP.z) * kp;
+  G.shake *= Math.exp(-dt * 9);
+  const s = G.shake;
+  cam.position.set(camP.x + rnd(-1, 1) * s, camP.y + rnd(-1, 1) * s * 0.6, camP.z + rnd(-1, 1) * s);
+  cam.lookAt(P.x + Math.sin(P.h) * 16, 0, P.z + Math.cos(P.h) * 16);
+}
+let camH = 0;
+const camP = new THREE.Vector3(0, 6, -12);
+function objText() {
+  if (G.stage === 1) return 'Gates ' + G.gatesPassed + '/' + GATES.length + ' · ' + Math.max(0, GATE_TIME - G.stageT).toFixed(0) + 's left';
+  let s = 'Foes left ' + (G.en.length + G.spawnQ.length);
+  const dr = G.en.find(e => e.type === 'dragon');
+  if (dr) s += ' · oars raked ' + (+(dr.brk[0] > G.sim) + (dr.brk[1] > G.sim)) + '/2 · sides ' + (3 - dr.hp) + '/3';
+  return s;
+}
+function renderHud() {
+  const P = G.p;
+  $('hull').style.width = Math.max(0, P.hp) + '%';
+  $('stage').textContent = 'Stage ' + G.stage + ' · ' + STAGES[G.stage - 1].name;
+  $('crew').textContent = 'Crew lost ' + G.crew + ' (stroke power -' + (G.crew * 10) + '%)';
+  $('rhythm').textContent = (G.rhythm === 2 ? 'BATTLE 100 BPM' : '80 BPM') + ' · streak ' + G.streak;
+  $('obj').textContent = objText();
+  const ph = G.mt - G.lastBeat, span = G.nextBeat - G.lastBeat || 1;
+  const sc = 1 + 2 * clamp(1 - ph / span, 0, 1);
+  const ring = $('ring');
+  ring.style.transform = 'scale(' + sc.toFixed(3) + ')';
+  ring.style.borderColor = beatErr(G.mt) <= PERFECT_WIN ? '#7dff8a' : '#ffcf6a';
+  $('drum').style.boxShadow = '0 0 ' + (10 + 40 * G.flash) + 'px #ff9a3c';
+}
+function step(dt) {
+  G.wt += dt;
+  animWater(G.wt);
+  const st = G.state;
+  if (st !== 'pause') {
+    G.mt += dt; beatTick(); G.flash = Math.max(0, G.flash - dt * 4);
+    G.oarT[0] += dt; G.oarT[1] += dt;
+    if (st === 'play' && G.pend && G.mt - G.pend.t > PAIR_WIN) {
+      const q = G.pend; G.pend = null;
+      resolveStroke('single', q.t, q.t, q.side);
+    }
+    let sim = dt;
+    if (G.hitstop > 0) { G.hitstop -= dt; sim = 0; }
+    if (st === 'play' || st === 'clear' || st === 'ending') simulate(sim, st);
+    if (st === 'clear') {
+      G.clearT -= dt;
+      if (G.clearT <= 0) { if (G.stage >= 5) endingStart(); else loadStage(G.stage + 1); }
+    }
+    if (st === 'dead') {
+      G.deadT -= dt;
+      if (G.deadT <= 0) loadStage(G.stage);
+    }
+    if (st === 'ending') {
+      G.endT += dt;
+      scene.background.lerpColors(NIGHT, DAWN, clamp(G.endT / 6, 0, 1));
+      scene.fog.color.copy(scene.background);
+      if (G.endT > 6) showEnd();
+    }
+    updDebris(dt);
+    updParticles(dt);
+    for (const w of G.wrecks) {
+      w.t -= dt;
+      if (w.t <= 0) { w.t = rnd(0.05, 0.15); burst(w.x + rnd(-1, 1), 1.5, w.z + rnd(-1, 1), 2, PM.fire, 1.5, 4, 0.8, 0.35); }
+    }
+  }
+  G.p.drum.material.emissive.setRGB(G.flash * 0.9, G.flash * 0.35, 0);
+  for (const e of G.en) shipVisual(e, dt, null);
+  shipVisual(G.p, dt, G.oarT);
+  updateCamera(dt);
+  renderHud();
+}
+
+// ---------- input
+addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('pointerdown', e => {
+  if (G.state === 'title') { startRun(); return; }
+  if (G.state === 'pause') { setPause(false); return; }
+  if (G.state !== 'play') return;
+  if (e.button === 0) press(0);
+  else if (e.button === 2) press(1);
+});
+addEventListener('keydown', e => {
+  if (e.repeat) return;
+  const k = e.code;
+  if ((k === 'Space' || k === 'Enter') && G.state === 'title') { e.preventDefault(); startRun(); return; }
+  if (k === 'KeyR' && G.state === 'end') { startRun(); return; }
+  if (k === 'Escape') { if (G.state === 'play') setPause(true); else setPause(false); return; }
+  if (k === 'Backquote') { skipStage(); return; }
+  if (G.state !== 'play') return;
+  if (k === 'KeyA') press(0);
+  else if (k === 'KeyD') press(1);
+  else if (k === 'KeyS') G.keyS = true;
+});
+addEventListener('keyup', e => { if (e.code === 'KeyS') G.keyS = false; });
+addEventListener('resize', () => {
+  cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- boot
+loadStage(1, true);
+G.state = 'title';
+try {
+  const b = parseFloat(localStorage.getItem('longship_best'));
+  if (b > 0) $('best').textContent = 'Best run: ' + fmt(b);
+} catch (e) { /* storage optional */ }
+
+let lastT = null;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const t = now / 1000;
+  const dt = lastT === null ? 0 : Math.min(0.05, Math.max(0, t - lastT));
+  lastT = t;
+  try { step(dt); } catch (e) { console.error(e); }
+  try { renderer.render(scene, cam); } catch (e) { console.error(e); }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

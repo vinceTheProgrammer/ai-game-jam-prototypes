@@ -68,3 +68,13 @@ Random Wikipedia titles: `curl -s -A game-jam-seed "https://en.wikipedia.org/w/a
 - 39-zid (3D FP) — one earth-wall: raise to launch enemies, shove them off the arena.
 - 40-tripwire — two drones (WASD + mouse) with a beam whose power depends on distance.
 - 41-strata — falling-sand excavation; guide relics down with collapses.
+- 42-polarity (3D FP) — magnet gun tags red/blue; opposites slam together.
+- 43-spoof — steer enemy homing missiles with a decoy signal.
+- 44-rift — drag to split the ground; rifts open (fall) then slam shut (crush).
+- 45-tinea — moth folds wings to drop through bat sonar rings.
+- 46-strung — pluck guitar strings to fling critters; notes make melody.
+- 47-longship (3D) — two-button rowing on the drum beat; ram and rake oars.
+- 48-splat (3D FP) — darkness; paint reveals the arena and invisible stalkers.
+- 49-coupling (3D FP) — train roof defense; pull pins to detach cars with raiders.
+- 50-floe — slingshot leaps across tilting ice floes; carry survivors (heavier).
+- 51-tuba (3D FP) — charged sound blasts with wall echoes vs clockwork marchers.

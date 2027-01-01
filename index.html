@@ -50,7 +50,8 @@ const ROUNDS={
 3:'Round 3: intuitive, real-time only',
 4:'Round 4: deeper concepts, combat, first-person',
 5:'Round 5: original mechanics as mini-campaigns (beginning → finale → ending)',
-6:'Round 6: deeper planning — detailed briefs with fun hypotheses, tuning numbers and feel checklists'};
+6:'Round 6: deeper planning — detailed briefs with fun hypotheses, tuning numbers and feel checklists',
+7:'Round 7: deeper planning again, built on the round 5–6 picks — one familiar physical feel with a twist'};
 // [folder, title, round, description, tags, extra links]
 const G=[
 ['01-route-548','Route 548',1,'Turn-based road tiles on Jupiter’s shifting wind bands.',[],[['Opus build','index-opus.html']]],
@@ -92,6 +93,16 @@ const G=[
 ['38-luna-23','Luna 23',6,'Low-gravity tether swinging on the Moon; right the tipped probe.',['3d'],[]],
 ['39-zid','Zid',6,'One earth wall: raise it to launch enemies, shove it to push them into the void.',['3d','fp','fav'],[]],
 ['40-tripwire','Tripwire',6,'Two drones (WASD + mouse) joined by a beam whose power depends on distance.',[],[]],
+['42-polarity','Polarity',7,'Magnet gun: tag things red or blue; opposites slam together, likes shove apart.',['3d','fp'],[]],
+['43-spoof','Spoof',7,'No guns: project a decoy signal and steer enemy homing missiles into their own ships.',[],[]],
+['44-rift','Rift',7,'Drag to split the earth: enemies fall in, then the seam slams shut and crushes.',[],[]],
+['45-tinea','Tinea',7,'A moth dodging bat sonar: fold your wings to drop through the rings.',[],[]],
+['46-strung','Strung',7,'Pluck guitar strings to fling crawling critters off; your defense is your melody.',[],[]],
+['47-longship','Longship',7,'Row a Viking longship with two mouse buttons on the drum beat; ram and rake.',['3d'],[]],
+['48-splat','Splat',7,'Pitch-black arena: glowing paint is the only light and reveals invisible stalkers.',['3d','fp'],[]],
+['49-coupling','Coupling',7,'Defend a speeding train roof; pull coupling pins to cut raiders loose with the cars.',['3d','fp'],[]],
+['50-floe','Floe',7,'Slingshot-leap across tilting ice floes to rescue survivors; each one carried weighs you down.',[],[]],
+['51-tuba','Tuba',7,'A sound-cannon tuba: charge a blast, bounce echoes off walls, topple clockwork marchers.',['3d','fp'],[]],
 ['41-strata','Strata',6,'Falling-sand excavation: guide relics down with collapses, not your hands.',[],[]],
 ];
 const TAGN={'3d':['3D','t3d'],fp:['First-person','tfp'],fav:['Playtest pick','tfav'],v2:['Updated','tv2']};
@@ -104,7 +115,7 @@ const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&qu
 function ok(g){const t=g[4];if(filter==='2d'&&t.includes('3d'))return false;if(!['all','2d'].includes(filter)&&!t.includes(filter))return false;return !q||(g[1]+' '+g[3]).toLowerCase().includes(q)}
 function render(){
   let h='';
-  for(const r of [6,5,4,3,2,1]){
+  for(const r of [7,6,5,4,3,2,1]){
     const gs=G.filter(g=>g[2]===r&&ok(g));if(!gs.length)continue;
     h+=`<h2>${esc(ROUNDS[r].split(':')[0])}</h2><p class="rnote">${esc(ROUNDS[r].split(': ')[1])}</p><div class="grid">`;
     for(const g of gs){
