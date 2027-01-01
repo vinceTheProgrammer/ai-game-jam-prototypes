@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Signal Surfer</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#05070d}
+canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:crosshair}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+'use strict';
+const cv = document.getElementById('c');
+const g = cv.getContext('2d');
+let W = 0, H = 0;
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+addEventListener('resize', resize); resize();
+
+const PX_PER_BEAT = 130, TOL = 30, PERFECT_TOL = 16, HIT_TOL = 60, MULT_MAX = 8;
+const BEST_KEY = 'signalSurferBest';
+const NOTES = [55, 65.41, 73.42, 82.41, 98];
+let best = 0;
+try { best = +localStorage.getItem(BEST_KEY) || 0; } catch (e) {}
+
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const hash = (s, k) => { const x = Math.sin(s * 12.9898 + k * 78.233) * 43758.5453; return x - Math.floor(x); };
+
+/* ---------- audio (optional; created only inside a user gesture) ---------- */
+let AC = null, master = null, noiseBuf = null, nextSched = 0;
+function initAudio() {
+  if (AC) { if (AC.state === 'suspended') AC.resume().catch(() => {}); return; }
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    master = AC.createGain(); master.gain.value = 0.35; master.connect(AC.destination);
+    noiseBuf = AC.createBuffer(1, Math.floor(AC.sampleRate * 0.5), AC.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  } catch (e) { AC = null; }
+}
+const aNow = () => (AC ? AC.currentTime : 0);
+function tone(freq, dur, type, vol, t, slideTo) {
+  if (!AC) return;
+  const o = AC.createOscillator(), gn = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  gn.gain.setValueAtTime(vol, t); gn.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(gn); gn.connect(master); o.start(t); o.stop(t + dur + 0.02);
+}
+function noise(dur, vol, t, hp) {
+  if (!AC) return;
+  const s = AC.createBufferSource(); s.buffer = noiseBuf;
+  const f = AC.createBiquadFilter();
+  f.type = hp ? 'highpass' : 'bandpass'; f.frequency.value = hp || 900;
+  const gn = AC.createGain(); gn.gain.setValueAtTime(vol, t); gn.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  s.connect(f); f.connect(gn); gn.connect(master);
+  s.start(t, Math.random() * 0.3); s.stop(t + dur + 0.02);
+}
+// kick + hat + bass per beat, scheduled slightly ahead of the game beat clock
+function schedule() {
+  if (!AC) return;
+  const now = AC.currentTime, bd = 60 / S.bpm;
+  while (nextSched < S.beat + 0.25) {
+    const k = nextSched, when = now + Math.max(0, k - S.beat) * bd;
+    tone(150, 0.14, 'sine', 0.9, when, 42);
+    noise(0.05, 0.25, when + bd * 0.5, 6000);
+    tone(NOTES[Math.floor(hash(k + 0.5, 9) * NOTES.length)], 0.2, 'square', 0.08, when, 0);
+    nextSched++;
+  }
+}
+
+/* ---------- wave model ---------- */
+let stations = [], S, parts = [], pops = [];
+function makeStation(start) {
+  return { start, seed: Math.random() * 1000, off: rnd(-0.15, 0.15), amp: rnd(0.12, 0.3), fired: false };
+}
+// y of the wave at a (fractional) beat position; integer beats are the peaks
+function waveAt(b) {
+  let st = stations[0];
+  for (let i = 1; i < stations.length && stations[i].start <= b; i++) st = stations[i];
+  const k = Math.round(b), d = b - k;
+  const c = (1 + Math.cos(2 * Math.PI * d)) / 2;
+  const shape = Math.pow(c, S.spike);
+  const v = 0.4 + 0.6 * hash(st.seed, k);
+  const dir = hash(st.seed, k + 0.5) < 0.5 ? -1 : 1;
+  // |off|<=0.15H and amp<=0.30H keeps the wave inside the canvas at all times
+  return H / 2 + st.off * H + dir * st.amp * v * shape * H;
+}
+function ensureStations() {
+  while (stations[stations.length - 1].start < S.beat + 14) {
+    const last = stations[stations.length - 1];
+    stations.push(makeStation(last.start + Math.round(rnd(10, 18))));
+  }
+  while (stations.length > 2 && stations[1].start < S.beat - 6) stations.shift();
+}
+
+/* ---------- state ---------- */
+function reset() {
+  S = { mode: 'title', beat: 0, elapsed: 0, bpm: 100, spike: 1, score: 0, mult: 1, meter: 1,
+        strong: false, shake: 0, flash: 0, grain: 0, noiseT: 0, targetY: 0, dotY: 0 };
+  stations = [makeStation(0)];
+  S.targetY = S.dotY = waveAt(0); // dot starts exactly on the line
+  parts = []; pops = []; nextSched = 0;
+}
+function startGame() {
+  initAudio();
+  reset();
+  S.mode = 'play';
+}
+function gameOver() {
+  S.mode = 'over'; S.strong = false;
+  if (S.score > best) {
+    best = S.score;
+    try { localStorage.setItem(BEST_KEY, String(Math.floor(best))); } catch (e) {}
+  }
+  tone(220, 0.6, 'sawtooth', 0.3, aNow(), 40);
+  noise(0.6, 0.4, aNow(), 0);
+  S.shake = 14;
+}
+function burst(x, y, col, n) {
+  for (let i = 0; i < n; i++) parts.push({ x, y, vx: rnd(-300, 300), vy: rnd(-300, 300), life: 1, col });
+}
+function popup(x, y, text, col) { pops.push({ x, y, text, life: 1, col }); }
+
+function beatHit(k) {
+  const x = W * 0.33, d = Math.abs(S.dotY - waveAt(k));
+  if (d < PERFECT_TOL) {
+    const pts = Math.round(500 * S.mult);
+    S.score += pts; S.mult = Math.min(MULT_MAX, S.mult + 1);
+    S.shake = 8; S.flash = 1;
+    burst(x, S.dotY, '#7dffb0', 28);
+    popup(x + 16, S.dotY - 24, 'PERFECT +' + pts, '#7dffb0');
+    tone(880, 0.15, 'triangle', 0.3, aNow(), 1320);
+  } else if (d < HIT_TOL) {
+    const pts = Math.round(100 * S.mult);
+    S.score += pts;
+    burst(x, S.dotY, '#cfe8ff', 6);
+    popup(x + 16, S.dotY - 24, '+' + pts, '#cfe8ff');
+  }
+}
+
+function step(dt) {
+  S.elapsed += dt;
+  const t = Math.min(1, S.elapsed / 90);
+  S.bpm = 100 + 40 * t; S.spike = 1 + 4 * t;
+  const prev = S.beat;
+  S.beat += S.bpm / 60 * dt;
+  ensureStations();
+  for (const st of stations) {
+    if (!st.fired && st.start > prev && st.start <= S.beat) {
+      st.fired = true; S.shake = Math.max(S.shake, 6);
+      burst(W * 0.33, S.dotY, '#ffc857', 14);
+      popup(W * 0.33 + 20, S.dotY - 20, 'STATION CHANGE', '#ffc857');
+    }
+  }
+  for (let k = Math.floor(prev) + 1; k <= Math.floor(S.beat); k++) beatHit(k);
+
+  if (keys.w) S.targetY -= 900 * dt;
+  if (keys.s) S.targetY += 900 * dt;
+  S.targetY = clamp(S.targetY, H * 0.05, H * 0.95);
+  S.dotY += (S.targetY - S.dotY) * (1 - Math.exp(-dt * 22));
+
+  schedule();
+
+  S.strong = Math.abs(S.dotY - waveAt(S.beat)) < TOL;
+  if (S.strong) {
+    S.meter = Math.min(1, S.meter + dt * 0.12);
+    S.score += dt * 30 * S.mult;
+    S.mult = Math.min(MULT_MAX, S.mult + dt * 0.5);
+  } else {
+    S.meter -= dt * (0.25 + 0.15 * t);
+    S.mult = 1;
+    S.noiseT -= dt;
+    if (S.noiseT <= 0 && AC) { noise(0.07, 0.12, aNow(), 0); S.noiseT = 0.08; }
+  }
+  if (S.meter <= 0) { S.meter = 0; gameOver(); }
+}
+
+function update(dt) {
+  if (S.mode === 'play') step(dt);
+  S.grain += ((S.mode === 'play' && !S.strong ? 1 : 0) - S.grain) * Math.min(1, dt * 10);
+  for (const p of parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 600 * dt; p.life -= dt * 1.6; }
+  parts = parts.filter(p => p.life > 0);
+  for (const p of pops) { p.y -= 40 * dt; p.life -= dt * 0.9; }
+  pops = pops.filter(p => p.life > 0);
+  S.shake = Math.max(0, S.shake - dt * 30);
+  S.flash = Math.max(0, S.flash - dt * 3);
+}
+
+/* ---------- drawing ---------- */
+function text(str, x, y, size, color) {
+  g.fillStyle = color; g.font = 'bold ' + size + 'px monospace'; g.textAlign = 'center';
+  g.fillText(str, x, y);
+}
+function draw() {
+  const dotX = W * 0.33;
+  g.save();
+  if (S.shake > 0.2) g.translate(rnd(-S.shake, S.shake), rnd(-S.shake, S.shake));
+  g.fillStyle = '#05070d'; g.fillRect(-30, -30, W + 60, H + 60);
+  g.strokeStyle = 'rgba(120,160,255,0.08)'; g.lineWidth = 1;
+  g.beginPath(); g.moveTo(0, H / 2); g.lineTo(W, H / 2); g.stroke();
+
+  if (S.grain > 0.05) {
+    for (let i = 0; i < 150; i++) {
+      g.fillStyle = 'rgba(200,220,255,' + (0.35 * S.grain * Math.random()).toFixed(3) + ')';
+      g.fillRect(rnd(0, W), rnd(0, H), 2, 2);
+    }
+  }
+
+  const nx = stations.find(s => s.start > S.beat);
+  if (nx && nx.start - S.beat < 1.2) {
+    const x = dotX + (nx.start - S.beat) * PX_PER_BEAT;
+    g.save(); g.strokeStyle = 'rgba(255,200,87,0.7)'; g.setLineDash([6, 6]);
+    g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); g.restore();
+    g.fillStyle = '#ffc857'; g.font = 'bold 14px monospace'; g.textAlign = 'left';
+    g.fillText('STATION CHANGE', x + 8, 90);
+  }
+
+  g.lineWidth = 3; g.strokeStyle = S.strong ? '#7dffb0' : '#4fb3ff';
+  g.beginPath();
+  for (let x = 0; x <= W + 3; x += 3) {
+    const y = waveAt(S.beat + (x - dotX) / PX_PER_BEAT);
+    if (x === 0) g.moveTo(x, y); else g.lineTo(x, y);
+  }
+  g.stroke();
+
+  g.shadowBlur = S.strong ? 24 : 8;
+  g.shadowColor = S.strong ? '#7dffb0' : '#ff5c7a';
+  g.fillStyle = S.strong ? '#eaffef' : '#ff9bb0';
+  g.beginPath(); g.arc(dotX, S.dotY, 9, 0, Math.PI * 2); g.fill();
+  g.shadowBlur = 0;
+
+  for (const p of parts) {
+    g.globalAlpha = Math.max(0, p.life); g.fillStyle = p.col; g.fillRect(p.x, p.y, 3, 3);
+  }
+  g.globalAlpha = 1;
+  g.textAlign = 'left';
+  for (const p of pops) {
+    g.globalAlpha = Math.max(0, p.life);
+    text(p.text, p.x, p.y, 18, p.col);
+  }
+  g.globalAlpha = 1;
+
+  if (S.flash > 0) { g.fillStyle = 'rgba(125,255,176,' + (0.15 * S.flash).toFixed(3) + ')'; g.fillRect(0, 0, W, H); }
+
+  // HUD
+  g.textAlign = 'left'; g.fillStyle = '#cfe8ff'; g.font = '16px monospace';
+  g.fillText('SCORE ' + Math.floor(S.score), 20, 30);
+  g.fillText('x' + S.mult.toFixed(1) + '   BEST ' + Math.floor(Math.max(best, S.score)), 20, 52);
+  g.fillStyle = 'rgba(255,255,255,0.12)'; g.fillRect(20, H - 34, W * 0.3, 8);
+  g.fillStyle = S.strong ? '#7dffb0' : '#ff5c7a'; g.fillRect(20, H - 34, W * 0.3 * S.meter, 8);
+
+  if (S.mode !== 'play') {
+    g.fillStyle = 'rgba(5,7,13,0.55)'; g.fillRect(-30, -30, W + 60, H + 60);
+    const cy = H * 0.38;
+    if (S.mode === 'title') {
+      text('SIGNAL SURFER', W / 2, cy, 56, '#cfe8ff');
+      text('Click or press any key to tune in', W / 2, cy + 50, 18, '#8fb8e8');
+      text('BEST ' + Math.floor(best), W / 2, cy + 90, 16, '#8fb8e8');
+    } else {
+      text('SIGNAL LOST', W / 2, cy, 56, '#ff9bb0');
+      text('SCORE ' + Math.floor(S.score) + '   BEST ' + Math.floor(best), W / 2, cy + 50, 18, '#cfe8ff');
+      text('Click or press R to retune', W / 2, cy + 86, 18, '#8fb8e8');
+    }
+  }
+  g.restore();
+}
+
+/* ---------- input ---------- */
+const keys = { w: false, s: false };
+const isUp = k => k === 'w' || k === 'arrowup';
+const isDown = k => k === 's' || k === 'arrowdown';
+addEventListener('pointerdown', () => {
+  initAudio();
+  if (!S || S.mode !== 'play') startGame();
+});
+addEventListener('pointermove', e => { if (S) S.targetY = e.clientY; });
+addEventListener('keydown', e => {
+  initAudio();
+  const k = e.key.toLowerCase();
+  if (isUp(k)) keys.w = true;
+  if (isDown(k)) keys.s = true;
+  if (e.repeat) return;
+  if (!S || S.mode === 'title' || (S.mode === 'over' && k === 'r')) startGame();
+});
+addEventListener('keyup', e => {
+  const k = e.key.toLowerCase();
+  if (isUp(k)) keys.w = false;
+  if (isDown(k)) keys.s = false;
+});
+addEventListener('blur', () => { keys.w = false; keys.s = false; });
+
+/* ---------- loop (never blocks; errors are logged, loop keeps running) ---------- */
+reset();
+let last = performance.now();
+function frame(now) {
+  const dt = clamp((now - last) / 1000, 0, 0.05);
+  last = now;
+  try { update(dt); draw(); } catch (e) { console.error(e); }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

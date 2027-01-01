@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bell Records</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#07080d;color:#d8d2c2;font-family:Georgia,'Times New Roman',serif;user-select:none}
+canvas{display:block}
+#hud{position:fixed;top:14px;left:18px;font-size:15px;letter-spacing:.06em;text-shadow:0 0 6px #000;pointer-events:none}
+#bar{position:fixed;bottom:30px;left:50%;transform:translateX(-50%);width:240px;height:8px;border:1px solid #8a8370;background:#0008;pointer-events:none}
+#charge{height:100%;width:0;background:#e2d08a}
+#ov,#card{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}
+#ov{background:rgba(5,6,10,.82);cursor:pointer}
+#ov h1{font-weight:normal;font-size:56px;letter-spacing:.14em;margin:0 0 14px}
+#ov p{font-size:18px;margin:8px 0;opacity:.85}
+#card{pointer-events:none;font-size:40px;letter-spacing:.12em;text-shadow:0 0 12px #000;background:rgba(5,6,10,.35)}
+.hide{display:none!important}
+</style>
+</head>
+<body>
+<div id="hud"></div>
+<div id="bar"><div id="charge"></div></div>
+<div id="card" class="hide"></div>
+<div id="ov">
+  <h1 id="ovTitle"></h1>
+  <p id="ovBody"></p>
+  <p id="ovSub"></p>
+</div>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.185.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+
+const $ = id => document.getElementById(id);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const rnd = (a, b) => a + Math.random() * (b - a);
+const fmt = t => { const s = Math.floor(t); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); };
+const mat = c => new THREE.MeshLambertMaterial({ color: c });
+const FOG_NIGHT = 0x0a0c14, FOG_DAWN = 0xe9d8b4;
+const SPEED = 5.5, GRAV = 24, JUMP = 8.5, EYE = 1.6, HEIGHT = 1.7, CREATURE_SPEED = 2.4;
+
+// ---------- renderer, scene, lights, handbell
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(FOG_NIGHT);
+scene.fog = new THREE.Fog(FOG_NIGHT, 10, 48);
+const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.05, 140);
+camera.rotation.order = 'YXZ';
+scene.add(camera);
+const ambient = new THREE.AmbientLight(0x50567a, 1.2);
+scene.add(ambient);
+const moon = new THREE.DirectionalLight(0x9aaee0, 0.7);
+moon.position.set(-20, 30, 10);
+scene.add(moon);
+const lantern = new THREE.PointLight(0xffb463, 1.4, 14, 1.4);
+camera.add(lantern);
+scene.add(camera);
+const handbell = new THREE.Group();
+handbell.add(new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.13, 0.16, 14), mat(0xc9a23c)));
+const handle = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.12, 0.03), mat(0x3a2a1a));
+handle.position.y = 0.14;
+handbell.add(handle);
+handbell.position.set(0.28, -0.3, -0.5);
+camera.add(handbell);
+const RING_GEO = new THREE.RingGeometry(0.85, 1, 56).rotateX(-Math.PI / 2);
+const PART_GEO = new THREE.BoxGeometry(0.1, 0.1, 0.1);
+const DEBRIS_GEO = new THREE.BoxGeometry(1.6, 0.8, 1.6);
+const SHADOW_GEO = new THREE.CircleGeometry(0.85, 24).rotateX(-Math.PI / 2);
+
+// ---------- audio (WebAudio blips and bell partials)
+let actx = null;
+function audioInit() {
+  if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { } }
+  if (actx && actx.state === 'suspended') actx.resume();
+}
+function tone(f, t, vol, dur) {
+  if (!actx) return;
+  const s = actx.currentTime + t, o = actx.createOscillator(), g = actx.createGain();
+  o.type = 'sine'; o.frequency.value = f;
+  g.gain.setValueAtTime(vol, s); g.gain.exponentialRampToValueAtTime(0.0001, s + dur);
+  o.connect(g).connect(actx.destination); o.start(s); o.stop(s + dur + 0.05);
+}
+function bellSound(c) {
+  const base = 392 * rnd(0.98, 1.02), vol = 0.08 + 0.2 * c, dur = 1.5 + 3 * c;
+  [[1, 1, 1], [2.76, 0.5, 0.6], [5.4, 0.25, 0.35], [8.93, 0.12, 0.2]].forEach(([m, a, k]) => tone(base * m, 0, vol * a, dur * k));
+}
+function blip(f0, f1, dur) {
+  if (!actx) return;
+  const s = actx.currentTime, o = actx.createOscillator(), g = actx.createGain();
+  o.type = 'square'; o.frequency.setValueAtTime(f0, s); o.frequency.exponentialRampToValueAtTime(f1, s + dur);
+  g.gain.setValueAtTime(0.06, s); g.gain.exponentialRampToValueAtTime(0.0001, s + dur);
+  o.connect(g).connect(actx.destination); o.start(s); o.stop(s + dur + 0.05);
+}
+
+// ---------- campaign: title, 4 stages, finale (index 4)
+const STAGES = [
+  { name: 'The Alley', w: 3, len: 80, n: 1 },
+  { name: 'The Gathering', w: 5, len: 90, n: 5 },
+  { name: 'Falling Stones', w: 5, len: 90, n: 2, debris: 0.7 },
+  { name: 'The Deaf', w: 5, len: 100, n: 5, deaf: true },
+  { name: "St. Cronan's Tower", w: 4, len: 50, n: 10, finale: true }
+];
+
+// ---------- state
+let world = null, S = null, stageIdx = 0, zMin = -90;
+let solids = [], creatures = [], debrisList = [], rings = [], parts = [];
+const P = { x: 0, y: 0, z: 0, vy: 0, on: false };
+let yaw = 0, pitch = 0, shake = 0, hit = 0, cd = 0, holding = false, hold = 0;
+let state = 'title', resumeTo = 'play', cardT = 0, stageT = 0, runTime = 0, deaths = 0, frozenCount = 0, cleared = 0, dawnT = 0, spawnT = 0;
+const keys = {};
+let bestTime = null;
+try { bestTime = parseFloat(localStorage.getItem('bellBest')) || null; } catch (e) { }
+
+// ---------- world building
+function buildStage(i) {
+  stageIdx = i; S = STAGES[i];
+  if (world) scene.remove(world);
+  world = new THREE.Group(); scene.add(world);
+  solids = []; creatures = []; debrisList = []; rings = []; stageT = 0; spawnT = 1;
+  const W = S.w, L = S.len;
+  zMin = S.finale ? -77.5 : -L - 1;
+  P.x = 0; P.y = 0; P.z = 0; P.vy = 0; P.on = true;
+
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(220, 300), mat(0x1b1e27));
+  ground.rotation.x = -Math.PI / 2; ground.position.z = -130; world.add(ground);
+  const road = new THREE.Mesh(new THREE.PlaneGeometry(W * 2, L + 60), mat(0x2b2e38));
+  road.rotation.x = -Math.PI / 2; road.position.set(0, 0.01, -(L + 40) / 2); world.add(road);
+
+  const HC = [0x3b2f2a, 0x2d3440, 0x3a3a44, 0x4a3b32, 0x2b3a38];
+  for (let z = 6; z > -L - 20; z -= rnd(5, 8)) for (const side of [-1, 1]) {
+    const hw = rnd(3, 5), hh = rnd(4, 11), hd = rnd(4, 7);
+    const h = new THREE.Mesh(new THREE.BoxGeometry(hw, hh, hd), mat(HC[(Math.random() * HC.length) | 0]));
+    h.position.set(side * (W + 2.5 + hw / 2), hh / 2, z); world.add(h);
+    if (Math.random() < 0.7) {
+      const win = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1, 0.7), new THREE.MeshBasicMaterial({ color: 0xffc27a }));
+      win.position.set(side * (W + 2.45), rnd(2, Math.max(2.5, hh - 1)), z + rnd(-hd / 3, hd / 3)); world.add(win);
+    }
+  }
+
+  if (!S.finale) {
+    for (const sx of [-W, W]) {
+      const p = new THREE.Mesh(new THREE.BoxGeometry(0.4, 3, 0.4), mat(0x6a5a3a));
+      p.position.set(sx, 1.5, -L); world.add(p);
+    }
+    const bar = new THREE.Mesh(new THREE.BoxGeometry(2 * W + 0.4, 0.2, 0.4), new THREE.MeshBasicMaterial({ color: 0xffe3a0 }));
+    bar.position.set(0, 3, -L); world.add(bar);
+  } else {
+    // 20 half-metre steps from z=-50 up to a 10 m platform at z -70..-78, great bell on top
+    for (let i = 0; i < 20; i++) {
+      const top = (i + 1) * 0.5, z0 = -50 - (i + 1), z1 = -50 - i;
+      const m = new THREE.Mesh(new THREE.BoxGeometry(4, top, 1), mat(0x4a4540));
+      m.position.set(0, top / 2, (z0 + z1) / 2); world.add(m);
+      solids.push({ x0: -2, x1: 2, z0, z1, top, fixed: true });
+    }
+    const pl = new THREE.Mesh(new THREE.BoxGeometry(8, 10, 8), mat(0x4a4540));
+    pl.position.set(0, 5, -74); world.add(pl);
+    solids.push({ x0: -4, x1: 4, z0: -78, z1: -70, top: 10, fixed: true });
+    const gb = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 1.1, 1.6, 20), new THREE.MeshLambertMaterial({ color: 0xd8b24a, emissive: 0x3a2a00 }));
+    gb.position.set(0, 11.6, -74); world.add(gb);
+  }
+
+  for (let k = 0; k < S.n; k++) {
+    if (S.finale) creatures.push(makeCreature(rnd(-W + 1, W - 1), rnd(4, 20), false, true));
+    else if (S.n === 1) creatures.push(makeCreature(rnd(-1, 1), -38, false, false));
+    else creatures.push(makeCreature(rnd(-W + 1.2, W - 1.2), -14 - (k + 0.5) * ((L - 26) / S.n) + rnd(-2, 2), !!S.deaf, false));
+  }
+}
+
+function makeCreature(x, z, deaf, hunt) {
+  const g = new THREE.Group(), bm = mat(0x17161c);
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.38, 1.2, 4, 10), bm);
+  body.position.y = 1.3; g.add(body);
+  const face = new THREE.Mesh(new THREE.SphereGeometry(0.26, 14, 10), new THREE.MeshLambertMaterial({ color: 0xd9d2c2, emissive: 0x1c1c18 }));
+  face.position.y = 2.35; g.add(face);
+  world.add(g);
+  return { g, bm, x, z, deaf, st: hunt ? 'hunt' : 'idle', ht: hunt ? 99 : 0, frz: 0, face: 0, wx: x, wz: z, wt: 0 };
+}
+
+function surfaceAt(x, z) {
+  let s = 0;
+  for (const b of solids) if (x > b.x0 && x < b.x1 && z > b.z0 && z < b.z1 && b.top > s) s = b.top;
+  return s;
+}
+
+// ---------- creatures
+function moveC(c, ux, uz, dist) {
+  c.x = clamp(c.x + ux * dist, -S.w + 0.6, S.w - 0.6);
+  c.z = clamp(c.z + uz * dist, -S.len - 3, 30);
+  c.face = Math.atan2(ux, uz);
+}
+// returns true when an unfrozen creature touches the player
+function updCreature(c, dt) {
+  c.frz -= dt;
+  c.bm.color.setHex(c.frz > 0 ? 0x2c4f7a : 0x17161c);
+  if (c.frz > 0) return false;
+  c.frz = 0;
+  const dx = P.x - c.x, dz = P.z - c.z, d = Math.hypot(dx, dz) || 1e-3;
+  const fx = Math.sin(c.face), fz = Math.cos(c.face);
+  const seen = d < 12 && (dx * fx + dz * fz) / d > 0.3;
+  if (c.st === 'idle' && (c.deaf ? seen : d < 9)) { c.st = 'hunt'; c.ht = 6; }
+  if (c.st === 'hunt') {
+    if (c.deaf ? seen : d < 9) c.ht = c.deaf ? 3 : 6;
+    c.ht -= dt;
+    if (c.ht <= 0) c.st = 'idle';
+    else moveC(c, dx / d, dz / d, CREATURE_SPEED * dt);
+  } else {
+    c.wt -= dt;
+    if (c.wt <= 0) { c.wt = rnd(2, 4); c.wx = c.x + rnd(-2.5, 2.5); c.wz = c.z + rnd(-2.5, 2.5); }
+    const wx = c.wx - c.x, wz = c.wz - c.z, wd = Math.hypot(wx, wz);
+    if (wd > 0.2) moveC(c, wx / wd, wz / wd, 0.8 * dt);
+  }
+  const sy = surfaceAt(c.x, c.z);
+  c.g.position.set(c.x, sy, c.z);
+  c.g.rotation.y = c.face;
+  return Math.hypot(P.x - c.x, P.z - c.z) < 0.9 && Math.abs(P.y - sy) < 2;
+}
+
+// ---------- debris (stage 3)
+const allBoxes = () => solids.concat(debrisList.filter(d => !d.gone));
+function spawnDebris() {
+  const W = S.w, L = S.len;
+  const x = rnd(-W + 1.2, W - 1.2), z = clamp(P.z + rnd(-9, 1), -L + 1, 0);
+  if (Math.hypot(x - P.x, z - P.z) < 2.8) return;
+  const mesh = new THREE.Mesh(DEBRIS_GEO, mat(0x6b5a48));
+  mesh.position.set(x, 15, z); world.add(mesh);
+  const sh = new THREE.Mesh(SHADOW_GEO, new THREE.MeshBasicMaterial({ color: 0, transparent: true, opacity: 0.45, depthWrite: false }));
+  sh.position.set(x, 0.03, z); world.add(sh);
+  debrisList.push({ x, z, y: 15, x0: x - 0.8, x1: x + 0.8, z0: z - 0.8, z1: z + 0.8, top: 15.4, bottom: 14.6, frz: 0, mesh, sh, gone: false });
+}
+// highest fixed or frozen surface under a falling block
+function under(d) {
+  let s = 0;
+  for (const b of solids.concat(debrisList.filter(o => o !== d && !o.gone && o.frz > 0)))
+    if (b.top <= d.bottom + 0.05 && b.top > s && b.x1 > d.x0 && b.x0 < d.x1 && b.z1 > d.z0 && b.z0 < d.z1) s = b.top;
+  return s;
+}
+// returns true when a falling block hits the player
+function updDebris(d, dt) {
+  d.frz = Math.max(0, d.frz - dt);
+  d.mesh.material.color.setHex(d.frz > 0 ? 0x8fd6ff : 0x6b5a48);
+  if (d.frz > 0) return false;
+  d.y -= 8.5 * dt;
+  if (d.y - 0.4 <= under(d)) {
+    d.gone = true; world.remove(d.mesh, d.sh);
+    burst(d.x, 0.2, d.z, 0x8a7a66, 10, 2); shake = Math.max(shake, 0.12);
+    return false;
+  }
+  d.top = d.y + 0.4; d.bottom = d.y - 0.4; d.mesh.position.y = d.y;
+  return Math.abs(P.x - d.x) < 1.15 && Math.abs(P.z - d.z) < 1.15 && P.y < d.top - 0.05 && P.y + HEIGHT > d.bottom;
+}
+
+// ---------- player movement and collision
+function pushOut(b) {
+  if (b.top <= P.y + 0.6) return;
+  const r = 0.35, cx = clamp(P.x, b.x0, b.x1), cz = clamp(P.z, b.z0, b.z1);
+  let ex = P.x - cx, ez = P.z - cz, d = Math.hypot(ex, ez);
+  if (d >= r) return;
+  if (d < 1e-4) { ex = P.x - (b.x0 + b.x1) / 2; ez = P.z - (b.z0 + b.z1) / 2; d = Math.hypot(ex, ez) || 1; }
+  P.x = cx + ex / d * r; P.z = cz + ez / d * r;
+}
+function stepPlayer(dt) {
+  const fx = -Math.sin(yaw), fz = -Math.cos(yaw), rx = Math.cos(yaw), rz = -Math.sin(yaw);
+  const ax = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0), az = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
+  let vx = rx * ax + fx * az, vz = rz * ax + fz * az;
+  const m = Math.hypot(vx, vz);
+  if (m > 0) { vx = vx / m * SPEED; vz = vz / m * SPEED; }
+  P.x = clamp(P.x + vx * dt, -S.w + 0.5, S.w - 0.5);
+  P.z = clamp(P.z + vz * dt, zMin, 2);
+  for (const b of solids.concat(debrisList.filter(d => !d.gone && d.frz > 0))) pushOut(b);
+
+  if (P.on && keys.Space) { P.vy = JUMP; P.on = false; }
+  P.vy -= GRAV * dt; P.y += P.vy * dt;
+  for (const d of debrisList) // frozen blocks stop a jump from below
+    if (!d.gone && d.frz > 0 && P.vy > 0 && Math.abs(P.x - d.x) < 1.15 && Math.abs(P.z - d.z) < 1.15 && P.y + HEIGHT > d.bottom && P.y < d.bottom) { P.y = d.bottom - HEIGHT; P.vy = 0; }
+  let s = 0;
+  for (const b of allBoxes())
+    if (b.top <= P.y + 0.6 && b.top > s && P.x > b.x0 - 0.35 && P.x < b.x1 + 0.35 && P.z > b.z0 - 0.35 && P.z < b.z1 + 0.35) s = b.top;
+  if (P.vy <= 0 && (P.on ? P.y - s < 0.7 : P.y <= s)) { P.y = s; P.vy = 0; P.on = true; }
+  else P.on = false;
+}
+
+// ---------- ring mechanic
+function addRing(x, z, R, F) {
+  const m = new THREE.Mesh(RING_GEO, new THREE.MeshBasicMaterial({ color: 0xcfe6ff, transparent: true, opacity: 0.9, depthWrite: false }));
+  m.position.set(x, 0.06, z); m.scale.setScalar(0.01); world.add(m);
+  rings.push({ m, age: 0, R, F });
+}
+function updRings(dt) {
+  for (let i = rings.length - 1; i >= 0; i--) {
+    const r = rings[i]; r.age += dt;
+    const g = Math.min(1, r.age / 0.5);
+    r.m.scale.setScalar(Math.max(0.01, r.R * (1 - Math.pow(1 - g, 3))));
+    r.m.material.opacity = 0.9 * Math.pow(clamp(1 - r.age / r.F, 0, 1), 1.5);
+    if (r.age >= r.F) { world.remove(r.m); r.m.material.dispose(); rings.splice(i, 1); }
+  }
+}
+function burst(x, y, z, col, n, sp) {
+  for (let i = 0; i < n && parts.length < 200; i++) {
+    const m = new THREE.Mesh(PART_GEO, new THREE.MeshBasicMaterial({ color: col }));
+    m.position.set(x, y, z); scene.add(m);
+    const a = Math.random() * 6.283, e = rnd(0.3, 1.2) * sp;
+    parts.push({ m, vx: Math.cos(a) * e, vy: rnd(0.5, 1.5) * sp, vz: Math.sin(a) * e, life: rnd(0.5, 1) });
+  }
+}
+function updParts(dt) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i]; p.life -= dt; p.vy -= 12 * dt;
+    p.m.position.x += p.vx * dt; p.m.position.y += p.vy * dt; p.m.position.z += p.vz * dt;
+    if (p.life <= 0) { scene.remove(p.m); p.m.material.dispose(); parts.splice(i, 1); }
+  }
+}
+// c in [0.2, 1]: radius 4..12 m, freeze 2.2..5.2 s; loud (c >= 0.6) alerts creatures beyond the radius
+function ring(c) {
+  bellSound(c);
+  const R = 4 + 8 * c, F = 2.2 + 3 * c, loud = c >= 0.6, ox = P.x, oz = P.z;
+  cd = 1.5; shake = Math.max(shake, 0.1 + 0.3 * c);
+  if (loud) hit = Math.max(hit, 0.04 + 0.08 * c);
+  addRing(ox, oz, R, F);
+  burst(ox, 0.1, oz, 0xcfe6ff, 12, 1.5);
+  if (S.finale && Math.hypot(ox, oz + 74) < 4) return dawnSeq();
+  const hear = loud ? R + 14 * c : 0;
+  for (const k of creatures) {
+    const d = Math.hypot(k.x - ox, k.z - oz);
+    if (d <= R) { if (k.frz <= 0) frozenCount++; k.frz = F; }
+    else if (d <= hear && !k.deaf) { k.st = 'hunt'; k.ht = 6; }
+  }
+  for (const b of debrisList) if (!b.gone && Math.hypot(b.x - ox, b.z - oz) <= R) b.frz = F;
+}
+function dawnSeq() {
+  state = 'dawn'; dawnT = 0; shake = 1; hit = 0.2;
+  blip(220, 880, 1.2); bellSound(1); bellSound(1);
+  cleared++;
+  for (const c of creatures) c.frz = 999;
+  addRing(0, -74, 120, 6);
+}
+
+// ---------- flow
+function kill() {
+  deaths++; blip(330, 70, 0.45); shake = 0.7; hit = 0.12;
+  burst(P.x, P.y + 1, P.z, 0xa32a2a, 28, 3);
+  buildStage(stageIdx);
+}
+function clearStage() {
+  cleared++; blip(520, 1040, 0.35);
+  buildStage(stageIdx + 1);
+  startCard(S.name);
+}
+function startCard(text) {
+  state = 'card'; cardT = 1.5;
+  $('card').textContent = text; $('card').classList.remove('hide');
+}
+function showOv(t, b, s) {
+  $('ovTitle').textContent = t; $('ovBody').textContent = b; $('ovSub').textContent = s;
+  $('ov').classList.remove('hide');
+}
+function beginCampaign() {
+  deaths = 0; frozenCount = 0; cleared = 0; runTime = 0; yaw = 0; pitch = 0;
+  scene.background = new THREE.Color(FOG_NIGHT); scene.fog.color.setHex(FOG_NIGHT); ambient.intensity = 1.2;
+  buildStage(0);
+  $('ov').classList.add('hide');
+  startCard(S.name);
+}
+function endGame() {
+  state = 'end';
+  const total = runTime;
+  if (bestTime === null || total < bestTime) {
+    bestTime = total;
+    try { localStorage.setItem('bellBest', String(total)); } catch (e) { }
+  }
+  const score = Math.max(0, cleared * 1000 + frozenCount * 50 - deaths * 200 + Math.max(0, 300 - Math.round(total)) * 10);
+  showOv('Dawn', `Time ${fmt(total)}  ·  Score ${score}  ·  Best time ${fmt(bestTime)}`, 'Click to play again');
+  document.exitPointerLock();
+}
+function pauseGame() {
+  if (state !== 'play' && state !== 'card') return;
+  resumeTo = state; state = 'paused';
+  showOv('Paused', 'Click to resume', '');
+}
+
+function simulate(sd, dt) {
+  if (holding) hold += dt;
+  cd = Math.max(0, cd - dt);
+  $('charge').style.width = (holding ? clamp(hold / 1.4, 0, 1) * 100 : 0) + '%';
+  $('charge').style.background = cd > 0 ? '#6c7a8c' : '#e2d08a';
+  if (sd <= 0) return;
+  stageT += sd;
+  stepPlayer(sd);
+  if (S.debris) {
+    spawnT -= sd;
+    if (spawnT <= 0) { spawnDebris(); spawnT = (1 / S.debris) * rnd(0.6, 1.4); }
+  }
+  for (const d of debrisList) if (!d.gone && updDebris(d, sd)) return kill();
+  debrisList = debrisList.filter(d => !d.gone);
+  for (const c of creatures) if (updCreature(c, sd)) return kill();
+  if (!S.finale && P.z < -S.len) return clearStage();
+}
+
+function tick(dt, now) {
+  const locked = document.pointerLockElement === renderer.domElement;
+  if (!locked && (state === 'play' || state === 'card')) pauseGame();
+  if (state === 'play') {
+    const sd = hit > 0 ? 0 : dt;
+    if (hit > 0) hit -= dt;
+    simulate(sd, dt);
+  } else if (state === 'card') {
+    cardT -= dt;
+    if (cardT <= 0) { state = 'play'; $('card').classList.add('hide'); }
+  } else if (state === 'dawn') {
+    dawnT += dt;
+    const k = Math.min(1, dawnT / 3);
+    const col = new THREE.Color(FOG_NIGHT).lerp(new THREE.Color(FOG_DAWN), k);
+    scene.background = col; scene.fog.color.copy(col); ambient.intensity = 1.2 + 2 * k;
+    if (dawnT > 4.5) endGame();
+  }
+  if (S) $('hud').textContent = state === 'title' ? '' : S.name + '   ' + fmt(runTime);
+  if (state === 'play' || state === 'card') runTime += state === 'play' && hit <= 0 ? dt : 0;
+  updRings(dt); updParts(dt);
+  shake = Math.max(0, shake - dt * 2.2);
+  const sh = shake * 0.35;
+  camera.position.set(P.x + rnd(-sh, sh), P.y + EYE + rnd(-sh, sh), P.z + rnd(-sh, sh));
+  camera.rotation.set(pitch, yaw, 0);
+  lantern.intensity = 1.4 + 0.15 * Math.sin(now * 0.01);
+  handbell.rotation.x = holding ? -0.5 * clamp(hold / 1.4, 0, 1) : 0;
+}
+
+// ---------- input
+document.addEventListener('keydown', e => { keys[e.code] = true; if (e.code === 'Space') e.preventDefault(); });
+document.addEventListener('keyup', e => { keys[e.code] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+document.addEventListener('mousemove', e => {
+  if (document.pointerLockElement !== renderer.domElement) return;
+  yaw -= e.movementX * 0.0022;
+  pitch = clamp(pitch - e.movementY * 0.0022, -1.35, 1.35);
+});
+document.addEventListener('mousedown', e => {
+  if (e.button !== 0 || state !== 'play' || document.pointerLockElement !== renderer.domElement) return;
+  holding = true; hold = 0;
+});
+document.addEventListener('mouseup', e => {
+  if (e.button !== 0 || !holding) return;
+  holding = false;
+  if (state === 'play' && cd <= 0) ring(clamp(hold / 1.4, 0.2, 1));
+  hold = 0;
+});
+$('ov').addEventListener('click', () => {
+  audioInit();
+  if (state === 'title' || state === 'end') beginCampaign();
+  renderer.domElement.requestPointerLock();
+});
+document.addEventListener('pointerlockchange', () => {
+  if (document.pointerLockElement === renderer.domElement) {
+    if (state === 'paused') state = resumeTo;
+    if (state !== 'title' && state !== 'end') $('ov').classList.add('hide');
+  } else pauseGame();
+});
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- start
+buildStage(0);
+showOv('Bell Records', 'Click to play', 'Hold click to charge the bell, release to ring. WASD to move.');
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = clamp((now - last) / 1000, 0, 0.05); last = now;
+  try { tick(dt, now); } catch (e) { console.error(e); }
+  try { renderer.render(scene, camera); } catch (e) { console.error(e); }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

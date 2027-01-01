@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bounce Duel</title>
+<style>
+html,body{margin:0;height:100%;background:#0b0d12;color:#cfd8e3;font:14px/1.4 system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;user-select:none}
+canvas{width:min(96vw,880px);height:auto;aspect-ratio:880/560;background:#10141f;border-radius:6px;cursor:crosshair;touch-action:none}
+p{margin:10px 0 0;opacity:.7}
+</style>
+</head>
+<body>
+<canvas id="c" width="880" height="560"></canvas>
+<p>WASD move · hold/release LMB shoot · RMB recall · Shift dash (dash into bolts to deflect)</p>
+<script>
+'use strict';
+const TS=40,COLS=22,ROWS=14,W=880,H=560;
+const R=12,BR=5,SPD=170,DASH_V=520,DASH_T=0.16,DASH_CD=1.5,RECALL_V=900,CHG=0.8,ROUND_MAX=45,WIN=3;
+const MODS=['NO MODIFIER','MODIFIER: PORTALS','MODIFIER: SHIFTING WALLS','MODIFIER: DARKNESS'];
+const cv=document.getElementById('c'),g=cv.getContext('2d');
+const keys={},mouse={x:W/2,y:H/2};
+// grid: 0 empty, 1 stone, 2 crate (breaks after 2 hits), 3 moving wall
+const grid=new Uint8Array(COLS*ROWS),hp=new Uint8Array(COLS*ROWS),portal=new Int16Array(COLS*ROWS);
+const rnd=(a,b)=>a+Math.random()*(b-a);
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const held=(a,b)=>!!(keys[a]||keys[b]);
+const solid=(tx,ty)=>tx<0||ty<0||tx>=COLS||ty>=ROWS||grid[ty*COLS+tx]!==0;
+const solidPx=(x,y)=>solid(Math.floor(x/TS),Math.floor(y/TS));
+const tIdx=(x,y)=>Math.floor(y/TS)*COLS+Math.floor(x/TS);
+const ctr=i=>[(i%COLS)*TS+TS/2,((i/COLS)|0)*TS+TS/2];
+let duel=[],bolts=[],parts=[],pops=[],segs=[];
+let state='play',stateT=0,msg='',matchOver=false,roundT=0,shake=0,hitstop=0;
+let slowT=0,pendW=null,kx=0,ky=0,zoomK=0,flashT=0,flashC='',bannerT=0,mod=0;
+let match={pw:0,aw:0},streak=0,best=0,matchCount=0,aiLevel=0,sfx=null;
+try{best=+localStorage.getItem('bounceDuelBest')||0}catch(e){}
+
+function unlock(){try{if(!sfx)sfx=new(window.AudioContext||window.webkitAudioContext)();sfx.resume&&sfx.resume()}catch(e){}}
+function tone(f,f2,d,type,v){
+  try{
+    unlock();
+    const t=sfx.currentTime,o=sfx.createOscillator(),n=sfx.createGain();
+    o.type=type;o.frequency.setValueAtTime(f,t);o.frequency.exponentialRampToValueAtTime(f2,t+d);
+    n.gain.setValueAtTime(v,t);n.gain.exponentialRampToValueAtTime(0.001,t+d);
+    o.connect(n);n.connect(sfx.destination);o.start(t);o.stop(t+d);
+  }catch(e){}
+}
+function burst(x,y,col,n){
+  for(let i=0;i<n;i++){const a=rnd(0,6.283),s=rnd(40,260),l=rnd(.3,.7);parts.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:l,max:l,col});}
+  if(parts.length>300)parts.splice(0,parts.length-300);
+}
+function popup(t,x,y,col){pops.push({t,x,y,col,life:.9});}
+
+// ---------- layout ----------
+function bfs(s){
+  const dist=new Int16Array(COLS*ROWS).fill(-1),par=new Int16Array(COLS*ROWS).fill(-1),q=[s];
+  dist[s]=0;
+  for(let h=0;h<q.length;h++){
+    const c=q[h],x=c%COLS,y=(c/COLS)|0;
+    for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){
+      const nx=x+dx,ny=y+dy;
+      if(solid(nx,ny))continue;
+      const n=ny*COLS+nx;
+      if(dist[n]<0){dist[n]=dist[c]+1;par[n]=c;q.push(n);}
+    }
+  }
+  return{dist,par};
+}
+function border(){
+  grid.fill(0);
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++)if(x===0||y===0||x===COLS-1||y===ROWS-1)grid[y*COLS+x]=1;
+}
+// Mirror-symmetric pillars (a third are crates); retried until both spawns are connected.
+function genLayout(){
+  for(let t=0;t<40;t++){
+    border();hp.fill(0);
+    for(let y=1;y<ROWS-1;y++)for(let x=4;x<=9;x++)
+      if(Math.random()<0.18){const v=Math.random()<0.33?2:1;grid[y*COLS+x]=v;grid[y*COLS+(COLS-1-x)]=v;}
+    if(bfs(7*COLS+2).dist[7*COLS+19]>=0)return;
+  }
+  border();hp.fill(0);
+}
+function freeTile(){
+  for(let t=0;t<400;t++){
+    const x=1+Math.floor(Math.random()*(COLS-2)),y=1+Math.floor(Math.random()*(ROWS-2)),i=y*COLS+x;
+    const[cx,cy]=ctr(i);
+    if(grid[i]===0&&portal[i]===-1&&Math.hypot(cx-100,cy-300)>160&&Math.hypot(cx-780,cy-300)>160)return i;
+  }
+  return -1;
+}
+
+// ---------- bodies & bolts ----------
+const mkDuel=i=>({i,x:i?780:100,y:300,alive:true,bolt:null,dashT:0,dcd:0,dvx:0,dvy:0,think:0,path:[],fireT:-1,aimA:0,lp:-1,charging:false,chg:0});
+const mkBolt=o=>({x:0,y:0,vx:0,vy:0,st:0,owner:o,bounces:0,maxB:4,t:0,lastB:0,trail:[],lp:-1}); // st: 0 held, 1 flying, 2 floor, 3 recalling
+
+function fix(d){
+  const x0=Math.floor((d.x-R)/TS),x1=Math.floor((d.x+R)/TS),y0=Math.floor((d.y-R)/TS),y1=Math.floor((d.y+R)/TS);
+  for(let ty=y0;ty<=y1;ty++)for(let tx=x0;tx<=x1;tx++){
+    if(!solid(tx,ty))continue;
+    const cx=clamp(d.x,tx*TS,tx*TS+TS),cy=clamp(d.y,ty*TS,ty*TS+TS);
+    const ox=d.x-cx,oy=d.y-cy,dd=Math.hypot(ox,oy);
+    if(dd>=R)continue;
+    if(dd>0.001){const k=(R-dd)/dd;d.x+=ox*k;d.y+=oy*k;}
+    else{ // centre inside a block: push out along the nearest edge
+      const opts=[[d.x-tx*TS,-1,0],[tx*TS+TS-d.x,1,0],[d.y-ty*TS,0,-1],[ty*TS+TS-d.y,0,1]].sort((a,b)=>a[0]-b[0]);
+      d.x+=opts[0][1]*(opts[0][0]+R);d.y+=opts[0][2]*(opts[0][0]+R);
+    }
+  }
+}
+function moveBody(d,dx,dy){d.x+=dx;fix(d);d.y+=dy;fix(d);}
+
+function stopBolt(b){b.st=2;b.vx=b.vy=0;burst(b.x,b.y,'#e8f7ff',10);}
+function hitCrate(t){
+  if(grid[t]!==2)return;
+  if(++hp[t]>=2)grid[t]=0;
+  const[x,y]=ctr(t);burst(x,y,'#b07a45',hp[t]>=2?16:6);shake=Math.max(shake,4);
+}
+function stepBolt(b,dt){
+  const n=Math.max(1,Math.ceil(Math.hypot(b.vx,b.vy)*dt/3));
+  for(let k=0;k<n&&b.st===1;k++){
+    const sx=b.vx*dt/n,sy=b.vy*dt/n;
+    let hx=solidPx(b.x+sx,b.y),hy=solidPx(b.x,b.y+sy),dg=false;
+    if(!hx&&!hy&&solidPx(b.x+sx,b.y+sy)){hx=hy=dg=true;}
+    if(hx){b.vx=-b.vx;hitCrate(dg?tIdx(b.x+sx,b.y+sy):tIdx(b.x+sx,b.y));}
+    if(hy){b.vy=-b.vy;if(!dg)hitCrate(tIdx(b.x,b.y+sy));}
+    if(!hx)b.x+=sx;
+    if(!hy)b.y+=sy;
+    if(hx||hy){
+      b.bounces++;b.lastB=b.t;
+      burst(b.x,b.y,'#e8f7ff',5);tone(900,600,0.06,'triangle',0.05);
+      if(b.bounces>=b.maxB)stopBolt(b);
+    }
+  }
+}
+// Portal pairs: a body entering a portal tile appears on its partner; lp stops ping-pong until it leaves.
+function warp(o){
+  const t=tIdx(o.x,o.y),q=portal[t];
+  if(q<0){o.lp=-1;return;}
+  if(o.lp===t)return;
+  [o.x,o.y]=ctr(q);o.lp=q;burst(o.x,o.y,'#b185ff',12);
+}
+function moveSegs(){
+  for(const s of segs){
+    for(const c of s.cells)if(grid[c]===3)grid[c]=0;
+    s.cells=[];
+    const o=Math.round(Math.sin(roundT*0.9+s.ph)*2);
+    for(let k=0;k<3;k++){const c=(s.y+o+k)*COLS+s.x;if(grid[c]===0){grid[c]=3;s.cells.push(c);}}
+  }
+}
+function endRound(w){ // w: 0 player won, 1 AI won, -1 nobody (time up)
+  if(state!=='play')return;
+  state='end';stateT=1.5;slowT=0;pendW=null;
+  bolts.forEach(b=>{if(b.st===1||b.st===3)stopBolt(b);});
+  if(w===0)match.pw++;else if(w===1)match.aw++;
+  msg=w===0?'ROUND WON':w===1?'ROUND LOST':'TIME UP';
+  if(match.pw>=WIN||match.aw>=WIN){
+    matchOver=true;
+    if(match.pw>match.aw){
+      msg='MATCH WON';streak++;
+      if(streak>best){best=streak;try{localStorage.setItem('bounceDuelBest',best)}catch(e){}}
+    }else{msg='MATCH LOST';streak=0;}
+  }
+}
+function kill(d,b){ // starts a 0.6s slow-motion kill cam; the round ends when it finishes
+  if(state!=='play'||!d.alive||pendW!==null)return;
+  d.alive=false;
+  const self=b.owner===d.i;
+  hitstop=0.055;shake=12;kx=d.x;ky=d.y;
+  burst(d.x,d.y,d.i?'#ff9f43':'#4fd8ff',36);
+  popup(self?'SELF-BOUNCE!':'DIRECT HIT!',d.x,d.y-24,'#ff5577');
+  tone(180,40,0.35,'sawtooth',0.15);
+  pendW=1-d.i;slowT=0.6;
+}
+function updateBolt(b,dt){
+  b.t+=dt;
+  b.trail.push(b.x,b.y);if(b.trail.length>24)b.trail.splice(0,2);
+  stepBolt(b,dt);
+  if(b.st!==1)return;
+  warp(b);
+  if(b.t-b.lastB>2){stopBolt(b);return;}
+  for(const d of duel){
+    if(!d.alive||(d.i===b.owner&&b.bounces===0))continue;
+    if(Math.hypot(d.x-b.x,d.y-b.y)<R+BR){kill(d,b);return;}
+  }
+}
+// Recalled bolt: straight line (direction locked at recall), kills the first duelist it meets unless it is the owner.
+function updateRecall(b,dt){
+  b.t+=dt;
+  b.trail.push(b.x,b.y);if(b.trail.length>24)b.trail.splice(0,2);
+  if(b.t>3){b.st=2;b.vx=b.vy=0;return;}
+  const n=Math.max(1,Math.ceil(Math.hypot(b.vx,b.vy)*dt/3));
+  for(let k=0;k<n;k++){
+    const sx=b.vx*dt/n,sy=b.vy*dt/n;
+    if(solidPx(b.x+sx,b.y+sy)){stopBolt(b);return;}
+    b.x+=sx;b.y+=sy;
+    warp(b);
+    for(const d of duel){
+      if(!d.alive||Math.hypot(d.x-b.x,d.y-b.y)>=R+BR)continue;
+      if(d.i===b.owner){d.bolt=b;b.st=0;b.vx=b.vy=0;popup('BOLT RECALLED',d.x,d.y-24,'#ffd166');tone(700,1100,0.1,'sine',0.07);}
+      else kill(d,b);
+      return;
+    }
+  }
+}
+function fire(d,a,f){ // f: charge 0..1
+  const b=d.bolt;if(!b||!d.alive)return;
+  d.bolt=null;b.st=1;b.owner=d.i;b.x=d.x;b.y=d.y;
+  const sp=340+480*f;
+  b.vx=Math.cos(a)*sp;b.vy=Math.sin(a)*sp;
+  b.maxB=1+Math.round(3*f);
+  b.bounces=0;b.t=0;b.lastB=0;b.trail=[];b.lp=d.lp;
+  shake=Math.max(shake,3);burst(d.x,d.y,'#ffffff',8);
+  tone(620,260,0.12,'square',0.06);
+}
+function recall(d){
+  const q=bolts.find(x=>x.st===2&&x.owner===d.i);
+  if(state!=='play'||!d.alive||d.bolt||!q)return;
+  const a=Math.atan2(d.y-q.y,d.x-q.x);
+  q.st=3;q.vx=Math.cos(a)*RECALL_V;q.vy=Math.sin(a)*RECALL_V;q.t=0;q.trail=[];
+  tone(400,1200,0.25,'sawtooth',0.05);
+}
+function pickups(){
+  for(const b of bolts){
+    if(b.st!==2)continue;
+    for(const d of duel){
+      if(!d.alive||d.bolt)continue;
+      if(Math.hypot(d.x-b.x,d.y-b.y)<R+10){
+        d.bolt=b;b.st=0;
+        popup(b.owner!==d.i?'DISARMED!':'BOLT RECOVERED',d.x,d.y-24,'#ffd166');
+        tone(700,1100,0.1,'sine',0.07);
+        break;
+      }
+    }
+  }
+}
+function dashTo(d,dx,dy){const l=Math.hypot(dx,dy)||1;d.dvx=dx/l*DASH_V;d.dvy=dy/l*DASH_V;d.dashT=DASH_T;d.dcd=DASH_CD;}
+function dash(){
+  const P=duel[0];
+  if(state!=='play'||!P.alive||P.dcd>0)return;
+  let ix=(held('KeyD','ArrowRight')?1:0)-(held('KeyA','ArrowLeft')?1:0),iy=(held('KeyS','ArrowDown')?1:0)-(held('KeyW','ArrowUp')?1:0);
+  if(!ix&&!iy){ix=mouse.x-P.x;iy=mouse.y-P.y;}
+  dashTo(P,ix,iy);
+  burst(P.x,P.y,'#4fd8ff',10);tone(300,700,0.12,'sine',0.07);
+}
+
+// ---------- ray trace (shared by aim line and AI) ----------
+function clear(x0,y0,x1,y1){
+  const n=Math.ceil(Math.hypot(x1-x0,y1-y0)/8);
+  for(let i=1;i<n;i++){const t=i/n;if(solidPx(x0+(x1-x0)*t,y0+(y1-y0)*t))return false;}
+  return true;
+}
+// Follows the bolt physics. Returns who was hit (duel index or -1), bounce count and path points.
+function trace(x,y,a,maxB,sh){
+  let vx=Math.cos(a)*4,vy=Math.sin(a)*4,b=0;const pts=[x,y];
+  for(let s=0;s<450;s++){
+    let hx=solidPx(x+vx,y),hy=solidPx(x,y+vy);
+    if(!hx&&!hy&&solidPx(x+vx,y+vy))hx=hy=true;
+    if(hx)vx=-vx;
+    if(hy)vy=-vy;
+    if(hx||hy){
+      b++;pts.push(x,y);
+      if(b>maxB)return{who:-1,b,pts};
+    }
+    if(!hx)x+=vx;
+    if(!hy)y+=vy;
+    for(const d of duel)
+      if(d.alive&&(d.i!==sh||b>0)&&Math.hypot(d.x-x,d.y-y)<R+BR)return{who:d.i,b,pts};
+  }
+  pts.push(x,y);
+  return{who:-1,b,pts};
+}
+function findShot(d){
+  let best=null;
+  for(let k=0;k<72;k++){
+    const a=k*Math.PI/36,r=trace(d.x,d.y,a,1,d.i);
+    if(r.who===0&&(!best||r.b<best.b))best={a,b:r.b};
+  }
+  return best;
+}
+function nearSeg(p,a,b){
+  const dx=b.x-a.x,dy=b.y-a.y,L=dx*dx+dy*dy||1,t=clamp(((p.x-a.x)*dx+(p.y-a.y)*dy)/L,0,1);
+  return Math.hypot(p.x-a.x-dx*t,p.y-a.y-dy*t)<R+8;
+}
+
+// ---------- AI ----------
+function coverGoal(dist){
+  const P=duel[0];let best=-1,bs=1e9;
+  for(let pass=0;pass<2&&best<0;pass++)
+    for(let i=0;i<COLS*ROWS;i++){
+      if(dist[i]<0)continue;
+      const[x,y]=ctr(i);
+      if(Math.hypot(x-P.x,y-P.y)<110||(pass===0&&clear(x,y,P.x,P.y)))continue;
+      const s=dist[i]+rnd(0,3);
+      if(s<bs){bs=s;best=i;}
+    }
+  return best;
+}
+function dodgeGoal(d,dist,b){
+  const len=Math.hypot(b.vx,b.vy)||1,ux=b.vx/len,uy=b.vy/len,cx=Math.floor(d.x/TS),cy=Math.floor(d.y/TS);
+  let best=-1,bs=-1;
+  for(let dy=-3;dy<=3;dy++)for(let dx=-3;dx<=3;dx++){
+    const tx=cx+dx,ty=cy+dy;
+    if(solid(tx,ty)||dist[ty*COLS+tx]<0)continue;
+    const x=tx*TS+TS/2,y=ty*TS+TS/2;
+    const perp=Math.abs((x-b.x)*uy-(y-b.y)*ux);
+    if(perp>bs){bs=perp;best=ty*COLS+tx;}
+  }
+  return best;
+}
+function think(d){
+  const lvl=aiLevel,P=duel[0];
+  d.think=Math.max(0.12,0.4-0.05*lvl)*rnd(0.8,1.2);
+  const start=tIdx(d.x,d.y),{dist,par}=bfs(start);
+  const threat=bolts.find(b=>b.st===1&&(b.owner!==d.i||b.bounces>0)&&Math.hypot(b.x-d.x,b.y-d.y)<200&&((d.x-b.x)*b.vx+(d.y-b.y)*b.vy)>0);
+  const floorB=bolts.find(b=>b.st===2);
+  const own=bolts.find(b=>b.st===2&&b.owner===d.i);
+  if(own&&!d.bolt&&nearSeg(P,d,own))recall(d); // player stands between us and our bolt
+  let goal=-1;
+  if(threat){
+    if(threat.owner!==d.i&&d.dcd<=0&&Math.random()<0.05+0.09*lvl)dashTo(d,threat.x-d.x,threat.y-d.y); // deflect attempt
+    else{
+      goal=dodgeGoal(d,dist,threat);
+      if(goal>=0&&d.dcd<=0){const[x,y]=ctr(goal);dashTo(d,x-d.x,y-d.y);}
+    }
+    d.think=Math.min(d.think,0.15);
+  }else if(!d.bolt&&floorB){
+    goal=tIdx(floorB.x,floorB.y);
+  }else if(d.bolt){
+    const shot=findShot(d);
+    if(shot){d.aimA=shot.a;d.fireT=rnd(0.15,0.3)*(1-0.05*lvl);}
+    else goal=coverGoal(dist);
+  }else if(!floorB){
+    goal=tIdx(P.x,P.y); // nobody holds a bolt and none lies on the floor: close in
+  }else goal=coverGoal(dist);
+  d.path=[];
+  if(goal>=0&&goal!==start&&dist[goal]>=0){
+    let c=goal;
+    while(c!==start){d.path.unshift(c);c=par[c];}
+  }
+}
+function aiFire(d){
+  if(!d.bolt||!d.alive)return;
+  const s=findShot(d);
+  if(s)fire(d,s.a+rnd(-1,1)*Math.max(0.04,0.2-0.03*aiLevel),rnd(0.6,1));
+}
+function aiWalk(d,dt){
+  if(!d.path.length)return;
+  const c=d.path[0],[tx,ty]=ctr(c),dx=tx-d.x,dy=ty-d.y,l=Math.hypot(dx,dy),spd=160+6*Math.min(aiLevel,6);
+  if(l<6)d.path.shift();
+  else moveBody(d,dx/l*spd*dt,dy/l*spd*dt);
+}
+
+// ---------- round flow ----------
+function update(dt){
+  const P=duel[0],A=duel[1];
+  roundT+=dt;
+  if(roundT>ROUND_MAX){endRound(-1);return;}
+  for(const d of duel){d.dashT-=dt;d.dcd=Math.max(0,d.dcd-dt);}
+  if(P.alive){
+    if(P.charging)P.chg=Math.min(CHG,P.chg+dt);
+    if(P.dashT>0)moveBody(P,P.dvx*dt,P.dvy*dt);
+    else{
+      const ix=(held('KeyD','ArrowRight')?1:0)-(held('KeyA','ArrowLeft')?1:0),iy=(held('KeyS','ArrowDown')?1:0)-(held('KeyW','ArrowUp')?1:0);
+      const l=Math.hypot(ix,iy)||1,sp=SPD*(P.charging?0.5:1);
+      moveBody(P,ix/l*sp*dt,iy/l*sp*dt);
+    }
+  }
+  if(A.alive){
+    A.think-=dt;
+    if(A.think<=0)think(A);
+    if(A.dashT>0)moveBody(A,A.dvx*dt,A.dvy*dt);
+    else aiWalk(A,dt);
+    if(A.fireT>0){A.fireT-=dt;if(A.fireT<=0){A.fireT=-1;aiFire(A);}}
+  }
+  for(const d of duel)if(d.alive)warp(d);
+  // dash-deflect: a dash in its first 0.12s reflects any enemy flying bolt it touches
+  for(const d of duel){
+    if(!d.alive||d.dashT<=0||DASH_T-d.dashT>0.12)continue;
+    for(const b of bolts){
+      if(b.st!==1||b.owner===d.i||Math.hypot(d.x-b.x,d.y-b.y)>=R+BR+6)continue;
+      const a=d.i?Math.atan2(P.y-d.y,P.x-d.x):Math.atan2(mouse.y-d.y,mouse.x-d.x),sp=Math.hypot(b.vx,b.vy);
+      b.owner=d.i;b.vx=Math.cos(a)*sp;b.vy=Math.sin(a)*sp;b.bounces=0;b.t=0;b.lastB=0;b.trail=[];
+      hitstop=0.08;shake=10;flashT=0.4;flashC=d.i?'255,159,67':'79,216,255';
+      burst(b.x,b.y,'#ffffff',16);popup('DEFLECT!',d.x,d.y-28,'#ffd166');tone(1200,600,0.15,'square',0.08);
+    }
+  }
+  for(const b of bolts){
+    if(b.st===1)updateBolt(b,dt);
+    else if(b.st===3)updateRecall(b,dt);
+    if(state!=='play')return;
+  }
+  pickups();
+  if(mod===2)moveSegs();
+}
+function newRound(){
+  genLayout();
+  duel=[mkDuel(0),mkDuel(1)];
+  bolts=[mkBolt(0),mkBolt(1)];
+  bolts.forEach((b,i)=>{b.x=duel[i].x;b.y=duel[i].y;duel[i].bolt=b;});
+  portal.fill(-1);segs=[];
+  mod=Math.floor(Math.random()*4);
+  if(mod===1)for(let p=0;p<2;p++){const a=freeTile(),b=freeTile();if(a>=0&&b>=0&&a!==b){portal[a]=b;portal[b]=a;}}
+  if(mod===2)segs=[{x:10,y:5,ph:0,cells:[]},{x:11,y:5,ph:Math.PI,cells:[]}];
+  bannerT=1;
+  parts=[];pops=[];state='play';roundT=0;hitstop=0;slowT=0;pendW=null;
+}
+function newMatch(){
+  matchCount++;aiLevel=Math.min(matchCount-1,8);
+  match={pw:0,aw:0};matchOver=false;newRound();
+}
+function restart(){newMatch();}
+
+function step(dt){
+  bannerT=Math.max(0,bannerT-dt);flashT=Math.max(0,flashT-dt);
+  zoomK=clamp(zoomK+(slowT>0?dt:-dt)*3,0,1);
+  if(hitstop>0)hitstop-=dt;
+  else if(state==='play'){
+    if(slowT>0){slowT-=dt;update(dt*0.2);if(slowT<=0)endRound(pendW);}
+    else update(dt);
+  }
+  else if(state==='end'){stateT-=dt;if(stateT<=0){if(matchOver)state='over';else newRound();}}
+  for(const p of parts){p.x+=p.vx*dt;p.y+=p.vy*dt;p.vx*=0.9;p.vy*=0.9;p.life-=dt;}
+  parts=parts.filter(p=>p.life>0);
+  for(const p of pops)p.life-=dt;
+  pops=pops.filter(p=>p.life>0);
+  shake=Math.max(0,shake-dt*40);
+}
+
+// ---------- rendering ----------
+function draw(){
+  const P=duel[0],now=performance.now()/1000;
+  g.save();
+  if(shake>0)g.translate(rnd(-shake,shake),rnd(-shake,shake));
+  if(zoomK>0){const z=1+0.5*zoomK;g.translate(kx,ky);g.scale(z,z);g.translate(-kx,-ky);}
+  g.fillStyle='#10141f';g.fillRect(-40,-40,W+80,H+80);
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
+    const v=grid[y*COLS+x];if(!v)continue;
+    const edge=x===0||y===0||x===COLS-1||y===ROWS-1,X=x*TS,Y=y*TS;
+    if(v===2){
+      g.fillStyle=hp[y*COLS+x]?'#8a5f36':'#6e4c2b';g.fillRect(X+1,Y+1,TS-2,TS-2);
+      g.strokeStyle='#3d2a18';g.lineWidth=2;g.beginPath();
+      g.moveTo(X+7,Y+7);g.lineTo(X+TS-7,Y+TS-7);g.moveTo(X+TS-7,Y+7);g.lineTo(X+7,Y+TS-7);g.stroke();
+    }else{
+      g.fillStyle=edge?'#232b45':v===3?'#5b7bc0':'#3a4b78';g.fillRect(X+1,Y+1,TS-2,TS-2);
+    }
+  }
+  for(let i=0;i<portal.length;i++){
+    if(portal[i]<0)continue;
+    const[x,y]=ctr(i);g.strokeStyle=i<portal[i]?'#b185ff':'#ff7ad9';g.lineWidth=3;
+    g.beginPath();g.arc(x,y,12+2*Math.sin(now*4),0,6.283);g.stroke();
+  }
+  if(state==='play'&&P.alive&&P.bolt){ // dotted aim line: first bounce only, longer with charge
+    const f=P.charging?P.chg/CHG:0,p=trace(P.x,P.y,Math.atan2(mouse.y-P.y,mouse.x-P.x),0,0).pts;
+    let rem=160+560*f;
+    g.save();g.setLineDash([3,7]);g.strokeStyle='rgba(255,255,255,.55)';g.lineWidth=2;
+    g.beginPath();g.moveTo(p[0],p[1]);
+    for(let i=2;i<p.length&&rem>0;i+=2){
+      const sx=p[i-2],sy=p[i-1],ex=p[i],ey=p[i+1],L=Math.hypot(ex-sx,ey-sy);
+      if(L>=rem){g.lineTo(sx+(ex-sx)*rem/L,sy+(ey-sy)*rem/L);rem=0;}
+      else{g.lineTo(ex,ey);rem-=L;}
+    }
+    g.stroke();g.restore();
+  }
+  for(const d of duel){
+    if(!d.alive)continue;
+    const col=d.i?'#ff9f43':'#4fd8ff';
+    if(d.dashT>0){g.globalAlpha=.3;g.fillStyle=col;g.beginPath();g.arc(d.x-d.dvx*.05,d.y-d.dvy*.05,R,0,6.283);g.fill();g.globalAlpha=1;}
+    g.fillStyle=col;g.beginPath();g.arc(d.x,d.y,R,0,6.283);g.fill();
+    if(!d.bolt){g.strokeStyle=col;g.setLineDash([2,3]);g.lineWidth=2;g.beginPath();g.arc(d.x,d.y,R+4,0,6.283);g.stroke();g.setLineDash([]);}
+    if(!d.i&&d.dcd>0){
+      g.strokeStyle='rgba(255,255,255,.5)';g.lineWidth=3;g.beginPath();
+      g.arc(d.x,d.y,R+6,-Math.PI/2,-Math.PI/2+6.283*(1-d.dcd/DASH_CD));g.stroke();
+    }
+  }
+  if(P.alive&&P.charging){g.fillStyle='rgba(255,255,255,.2)';g.fillRect(P.x-18,P.y+R+8,36,5);g.fillStyle='#ffd166';g.fillRect(P.x-18,P.y+R+8,36*P.chg/CHG,5);}
+  const fly=[];
+  for(const b of bolts){
+    if(b.st===1||b.st===3){fly.push(b);continue;}
+    if(b.st===2){
+      const p=.5+.5*Math.sin(now*8);
+      g.strokeStyle='rgba(255,209,102,'+(.5+.5*p)+')';g.lineWidth=2;
+      g.beginPath();g.arc(b.x,b.y,9+p*3,0,6.283);g.stroke();
+      g.fillStyle='#ffd166';g.beginPath();g.arc(b.x,b.y,BR,0,6.283);g.fill();
+    }else{
+      const h=duel.find(d=>d.bolt===b);
+      if(h){const a=now*4+h.i*Math.PI;g.fillStyle='#fff';g.shadowBlur=8;g.shadowColor='#ffd166';
+        g.beginPath();g.arc(h.x+Math.cos(a)*18,h.y+Math.sin(a)*18,4,0,6.283);g.fill();g.shadowBlur=0;}
+    }
+  }
+  for(const p of parts){g.globalAlpha=Math.max(0,p.life/p.max);g.fillStyle=p.col;g.fillRect(p.x-2,p.y-2,4,4);}
+  g.globalAlpha=1;
+  if(mod===3){ // darkness: only a radius around you is visible
+    g.fillStyle='rgba(4,6,10,.94)';g.beginPath();g.rect(-40,-40,W+80,H+80);g.arc(P.x,P.y,130,0,6.283,true);g.fill('evenodd');
+  }
+  for(const b of fly){ // flying bolts always glow
+    for(let i=0;i<b.trail.length-2;i+=2){g.globalAlpha=i/b.trail.length*.6;g.fillStyle='#fff6c8';g.beginPath();g.arc(b.trail[i],b.trail[i+1],3,0,6.283);g.fill();}
+    g.globalAlpha=1;g.shadowBlur=12;g.shadowColor=b.st===3?'#7fffd4':'#ffd166';g.fillStyle='#fff';
+    g.beginPath();g.arc(b.x,b.y,BR,0,6.283);g.fill();g.shadowBlur=0;
+  }
+  g.font='700 14px system-ui';g.textAlign='center';
+  for(const p of pops){g.globalAlpha=Math.min(1,p.life*2);g.fillStyle=p.col;g.fillText(p.t,p.x,p.y-(1-p.life)*30);}
+  g.restore();
+
+  // HUD layer (not shaken or zoomed)
+  g.globalAlpha=1;
+  g.font='600 14px system-ui';g.fillStyle='#cfd8e3';g.textAlign='left';
+  g.fillText('Round '+(match.pw+match.aw+1)+'   You '+match.pw+' : '+match.aw+' AI   AI lv '+(aiLevel+1),14,22);
+  g.textAlign='right';g.fillText('Streak '+streak+'   Best '+best,W-14,22);
+  if(bannerT>0&&state==='play'){g.globalAlpha=Math.min(1,bannerT*3);g.font='700 22px system-ui';g.fillStyle='#ffd166';g.textAlign='center';g.fillText(MODS[mod],W/2,64);g.globalAlpha=1;}
+  if(flashT>0){
+    g.fillStyle='rgba('+flashC+','+(0.35*flashT/0.4)+')';g.fillRect(0,0,W,H);
+    g.globalAlpha=Math.min(1,flashT*3);g.font='900 52px system-ui';g.fillStyle='#fff';g.textAlign='center';g.fillText('DEFLECT',W/2,H/2-70);g.globalAlpha=1;
+  }
+  if(state==='end'||state==='over'){
+    g.textAlign='center';g.font='700 40px system-ui';g.fillStyle='#fff';g.fillText(msg,W/2,H/2-10);
+    if(state==='over'){g.font='16px system-ui';g.fillStyle='#cfd8e3';g.fillText('Click or press R for a rematch',W/2,H/2+26);}
+  }
+}
+
+// ---------- input & loop ----------
+function setMouse(e){const r=cv.getBoundingClientRect();mouse.x=(e.clientX-r.left)*W/r.width;mouse.y=(e.clientY-r.top)*H/r.height;}
+addEventListener('keydown',e=>{
+  unlock();
+  keys[e.code]=true;
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code))e.preventDefault();
+  if(e.code==='KeyR')restart();
+  if(e.code==='KeyE'&&!e.repeat)recall(duel[0]);
+  if((e.code==='ShiftLeft'||e.code==='ShiftRight')&&!e.repeat)dash();
+});
+addEventListener('keyup',e=>{keys[e.code]=false;});
+addEventListener('blur',()=>{for(const k in keys)keys[k]=false;});
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+cv.addEventListener('mousemove',setMouse);
+cv.addEventListener('mousedown',e=>{
+  unlock();setMouse(e);
+  if(state==='over'){restart();return;}
+  const P=duel[0];
+  if(e.button===2){recall(P);return;}
+  if(e.button===0&&state==='play'&&P.alive&&P.bolt){P.charging=true;P.chg=0;}
+});
+addEventListener('mouseup',e=>{
+  if(e.button!==0)return;
+  const P=duel[0];
+  if(!P.charging)return;
+  P.charging=false;
+  if(state==='play'&&P.alive&&P.bolt)fire(P,Math.atan2(mouse.y-P.y,mouse.x-P.x),P.chg/CHG);
+  P.chg=0;
+});
+
+let last=performance.now();
+function frame(ts){
+  requestAnimationFrame(frame); // scheduled first so the loop survives any error below
+  const dt=clamp((ts-last)/1000,0,0.05);
+  last=ts;
+  try{step(dt);draw();}
+  catch(e){console.error(e);if(state!=='over'){if(matchOver)state='over';else newRound();}}
+}
+newMatch();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

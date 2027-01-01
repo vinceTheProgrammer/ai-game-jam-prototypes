@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Derby Odds</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#1b2233;font-family:system-ui,Segoe UI,sans-serif;color:#fff;user-select:none}
+canvas{display:block}
+.hud{position:fixed;pointer-events:none;text-shadow:0 2px 0 #000;font-weight:800}
+#top{top:10px;left:14px;right:14px;display:flex;justify-content:space-between;font-size:20px}
+#odds{top:50px;right:14px;background:rgba(0,0,0,.55);padding:8px 10px;border-radius:8px;font-size:14px;min-width:190px;text-shadow:none}
+#odds .row{display:flex;justify-content:space-between;gap:12px;padding:2px 0}
+.dot{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}
+#bars{bottom:40px;left:14px;width:240px;font-size:12px}
+.bar{height:10px;background:rgba(0,0,0,.6);border-radius:5px;overflow:hidden;margin:3px 0 10px}
+.bar i{display:block;height:100%;width:100%}
+#tip{bottom:12px;left:0;right:0;text-align:center;font-size:15px;opacity:.85}
+#banner{top:28%;left:0;right:0;text-align:center;font-size:46px;font-weight:900;opacity:0;text-shadow:0 4px 0 #000}
+.pop{position:fixed;pointer-events:none;font-weight:900;text-shadow:0 2px 0 #000;transform:translate(-50%,-50%);white-space:nowrap;transition:transform .8s,opacity .8s}
+#over{position:fixed;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;background:rgba(0,0,0,.6);font-size:26px;text-align:center;cursor:pointer;line-height:1.6}
+</style>
+</head>
+<body>
+<div id="top" class="hud"><span id="score"></span><span id="round"></span></div>
+<div id="odds" class="hud"></div>
+<div id="bars" class="hud">HP<div class="bar"><i id="hp" style="background:#5f5"></i></div>BOOST<div class="bar"><i id="bst" style="background:#4cf"></i></div></div>
+<div id="tip" class="hud">WASD drive · SPACE boost · ram the favorites for big payouts</div>
+<div id="banner" class="hud"></div>
+<div id="over"></div>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.185.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+
+const $ = id => document.getElementById(id);
+const ARENA = 30, CR = 1.3, N = 6, SPAWN = 20, SUDDEN_AFTER = 40;
+const NAMES = ['YOU', 'VEX', 'BRICK', 'GOGO', 'TANK', 'FANG'];
+const COLS = [0xffd23f, 0xff4d4d, 0x4da6ff, 0x59d165, 0xc77dff, 0xff8c33];
+const CSS = COLS.map(c => '#' + c.toString(16).padStart(6, '0'));
+const PILLARS = [[-10, -6, 1.2], [10, 6, 1.2], [-8, 9, 1.2], [9, -10, 1.2]];
+const TAU = Math.PI * 2;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const rnd = (a, b) => a + Math.random() * (b - a);
+const wrap = a => { while (a > Math.PI) a -= TAU; while (a < -Math.PI) a += TAU; return a; };
+
+// ---- state ----
+let score = 0, best = 0, round = 1, gameOver = false, roundOver = false;
+let hitstop = 0, shake = 0, bannerT = 0, overT = 0, endT = 0, roundT = 0, sdT = 0, boardT = 0;
+try { best = +localStorage.getItem('derbyOddsBest') || 0; } catch (e) {}
+const keys = {};
+
+// ---- renderer / scene ----
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1b2233);
+scene.fog = new THREE.Fog(0x1b2233, 45, 95);
+const cam = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 200);
+scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+const sun = new THREE.DirectionalLight(0xffffff, 1.1);
+sun.position.set(10, 25, -8);
+scene.add(sun);
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(ARENA * 2, ARENA * 2), new THREE.MeshLambertMaterial({ color: 0x2d3b2d }));
+floor.rotation.x = -Math.PI / 2;
+scene.add(floor);
+const wallMat = new THREE.MeshLambertMaterial({ color: 0xe0e4ea });
+[[0, ARENA, ARENA * 2 + 2, 1], [0, -ARENA, ARENA * 2 + 2, 1], [ARENA, 0, 1, ARENA * 2 + 2], [-ARENA, 0, 1, ARENA * 2 + 2]].forEach(([x, z, w, d]) => {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, 1.6, d), wallMat);
+  m.position.set(x, 0.8, z);
+  scene.add(m);
+});
+const pillarMat = new THREE.MeshLambertMaterial({ color: 0x8a6d55 });
+PILLARS.forEach(([x, z, r]) => {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, 2.4, 12), pillarMat);
+  m.position.set(x, 1.2, z);
+  scene.add(m);
+});
+const camBase = new THREE.Vector3(0, 16, -12), camGoal = new THREE.Vector3(), shakeV = new THREE.Vector3();
+cam.position.copy(camBase);
+
+// ---- particles (pooled) ----
+const partGeo = new THREE.BoxGeometry(1, 1, 1);
+const particles = [];
+for (let k = 0; k < 220; k++) {
+  const m = new THREE.Mesh(partGeo, new THREE.MeshLambertMaterial({ color: 0xffffff }));
+  m.visible = false;
+  scene.add(m);
+  particles.push({ m, life: 0, max: 1, s: 0.3, v: new THREE.Vector3() });
+}
+let pIdx = 0;
+function spawnP(x, y, z, color, n, speed, life, size, up) {
+  for (let k = 0; k < n; k++) {
+    const p = particles[pIdx];
+    pIdx = (pIdx + 1) % particles.length;
+    p.life = p.max = life * rnd(0.7, 1.2);
+    p.s = size * rnd(0.6, 1.3);
+    p.m.material.color.setHex(color);
+    p.m.visible = true;
+    p.m.position.set(x + rnd(-0.3, 0.3), y, z + rnd(-0.3, 0.3));
+    const a = rnd(0, TAU), sp = speed * rnd(0.3, 1);
+    p.v.set(Math.cos(a) * sp, up * rnd(0.5, 1.2), Math.sin(a) * sp);
+  }
+}
+function updateP(dt) {
+  for (const p of particles) {
+    if (p.life <= 0) continue;
+    if ((p.life -= dt) <= 0) { p.m.visible = false; continue; }
+    p.v.y -= 9 * dt;
+    p.m.position.addScaledVector(p.v, dt);
+    if (p.m.position.y < 0.1) { p.m.position.y = 0.1; p.v.y = 0; }
+    p.v.multiplyScalar(Math.exp(-2 * dt));
+    p.m.scale.setScalar(p.s * p.life / p.max + 0.05);
+  }
+}
+
+// ---- cars ----
+const cars = [];
+function makeCar(i) {
+  const g = new THREE.Group();
+  const mat = new THREE.MeshLambertMaterial({ color: COLS[i] });
+  const dark = new THREE.MeshLambertMaterial({ color: 0x222831 });
+  const body = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.8, 3), mat); body.position.y = 0.6;
+  const cab = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.6, 1.5), dark); cab.position.set(0, 1.2, -0.2);
+  const bump = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.35, 0.3), new THREE.MeshLambertMaterial({ color: 0x9aa3b0 }));
+  bump.position.set(0, 0.35, 1.6);
+  g.add(body, cab, bump);
+  for (const [wx, wz] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+    const w = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.55, 0.6), dark);
+    w.position.set(wx * 0.95, 0.27, wz);
+    g.add(w);
+  }
+  const mark = new THREE.Mesh(new THREE.ConeGeometry(0.4, 0.8, 4), new THREE.MeshLambertMaterial({ color: 0xffffff, emissive: 0xffff66 }));
+  mark.rotation.x = Math.PI; mark.position.y = 2.6; mark.visible = false;
+  g.add(mark);
+  scene.add(g);
+  return { i, name: NAMES[i], g, mat, mark, x: 0, z: 0, h: 0, vx: 0, vz: 0, hp: 100, kills: 0, state: 'live', t: 0,
+    lastHit: -1, flash: 0, odds: 1, liveOdds: 1, boostE: 100, aiT: 0, aiTo: null };
+}
+for (let i = 0; i < N; i++) cars.push(makeCar(i));
+
+function startRound() {
+  roundOver = false; roundT = 0; sdT = 0; endT = 0;
+  cars.forEach((c, k) => {
+    const a = k / N * TAU + round * 0.4;
+    c.x = Math.cos(a) * SPAWN; c.z = Math.sin(a) * SPAWN;
+    c.h = Math.atan2(-c.x, -c.z); // face the arena centre
+    c.vx = c.vz = 0; c.hp = 100; c.kills = 0; c.state = 'live'; c.t = 0; c.lastHit = -1;
+    c.flash = 0; c.mat.emissive.setRGB(0, 0, 0); c.boostE = 100; c.aiT = 0; c.aiTo = null;
+    c.g.visible = true;
+  });
+  banner(`ROUND ${round}`, '#fff', 1.4);
+}
+
+function drive(c, dt, thr, str, boost) {
+  const maxS = boost ? 34 : 22;
+  let fs = c.vx * Math.sin(c.h) + c.vz * Math.cos(c.h);
+  c.h += str * 2.6 * Math.min(1, Math.abs(fs) / 6) * (fs < -0.5 ? -1 : 1) * dt;
+  const fx = Math.sin(c.h), fz = Math.cos(c.h), rx = fz, rz = -fx;
+  fs = c.vx * fx + c.vz * fz;
+  let ls = c.vx * rx + c.vz * rz;
+  ls *= Math.exp(-(str !== 0 && Math.abs(fs) > 8 ? 1.2 : 6) * dt); // low grip while steering = drift
+  let acc = thr > 0 ? (boost ? 34 : 20) : thr < 0 ? -26 : 0;
+  if (thr > 0 && fs >= maxS) acc = 0;
+  fs += acc * dt;
+  if (thr === 0) fs *= Math.exp(-0.5 * dt);
+  if (fs > maxS) fs = maxS + (fs - maxS) * Math.exp(-3 * dt);
+  fs = Math.max(-10, fs);
+  c.vx = fx * fs + rx * ls; c.vz = fz * fs + rz * ls;
+  c.x += c.vx * dt; c.z += c.vz * dt;
+  return { drift: Math.abs(ls), speed: Math.abs(fs) };
+}
+
+function hurt(c, dmg, by) {
+  if (dmg < 0.5 || c.state !== 'live') return;
+  c.hp = Math.max(0, c.hp - dmg);
+  if (by >= 0) c.lastHit = by;
+  c.flash = 0.12; c.mat.emissive.setRGB(0.6, 0.6, 0.6);
+  pop('-' + Math.round(dmg), c.x, 2.4, c.z, '#ffb3b3', 18 + Math.min(20, dmg));
+  if (c.hp <= 0) { c.state = 'smoke'; c.t = 0; }
+}
+
+// which part of c faces the other car (nx,nz = direction from c to other)
+function armor(c, nx, nz) {
+  const f = nx * Math.sin(c.h) + nz * Math.cos(c.h), r = nx * Math.cos(c.h) - nz * Math.sin(c.h);
+  if (Math.abs(f) >= Math.abs(r)) return f > 0 ? 0.5 : 1.0; // front bumper armored, rear plain
+  return 2.0; // side doors
+}
+
+function collide(a, b) {
+  const dx = b.x - a.x, dz = b.z - a.z, d = Math.hypot(dx, dz), min = CR * 2;
+  if (d >= min || d < 1e-4) return;
+  const nx = dx / d, nz = dz / d, ov = min - d;
+  a.x -= nx * ov / 2; a.z -= nz * ov / 2; b.x += nx * ov / 2; b.z += nz * ov / 2;
+  const rv = (a.vx - b.vx) * nx + (a.vz - b.vz) * nz; // closing speed along impact normal
+  if (rv <= 0) return;
+  a.vx -= nx * rv * 0.55; a.vz -= nz * rv * 0.55; b.vx += nx * rv * 0.55; b.vz += nz * rv * 0.55;
+  const dA = rv * 0.9 * armor(a, nx, nz), dB = rv * 0.9 * armor(b, -nx, -nz);
+  hurt(a, dA, b.i); hurt(b, dB, a.i);
+  if (rv > 6) blip(rnd(150, 220), 0.08, 'square', 0.07, 0.5);
+  if (Math.max(dA, dB) > 12) { hitstop = Math.max(hitstop, 0.05); shake = Math.max(shake, 0.6); }
+}
+
+function bounds(c) {
+  const lim = ARENA - CR;
+  if (Math.abs(c.x) > lim) { const s = Math.sign(c.x); c.x = s * lim; const vn = c.vx * s; if (vn > 0) { c.vx -= s * vn * 1.6; if (vn > 6) hurt(c, vn * 0.5, -1); } }
+  if (Math.abs(c.z) > lim) { const s = Math.sign(c.z); c.z = s * lim; const vn = c.vz * s; if (vn > 0) { c.vz -= s * vn * 1.6; if (vn > 6) hurt(c, vn * 0.5, -1); } }
+  for (const [px, pz, pr] of PILLARS) {
+    const dx = c.x - px, dz = c.z - pz, d = Math.hypot(dx, dz), m = pr + CR;
+    if (d < m && d > 1e-4) {
+      const nx = dx / d, nz = dz / d;
+      c.x = px + nx * m; c.z = pz + nz * m;
+      const vn = c.vx * nx + c.vz * nz;
+      if (vn < 0) { c.vx -= nx * vn * 1.6; c.vz -= nz * vn * 1.6; if (-vn > 6) hurt(c, -vn * 0.5, -1); }
+    }
+  }
+}
+
+function explode(c) {
+  c.state = 'gone';
+  c.g.visible = false;
+  spawnP(c.x, 1, c.z, 0xff9933, 36, 14, 0.9, 0.45, 7);
+  spawnP(c.x, 1, c.z, 0x333333, 12, 5, 1.4, 0.7, 3);
+  shake = Math.max(shake, 0.9);
+  hitstop = Math.max(hitstop, 0.05);
+  blip(110, 0.6, 'sawtooth', 0.22, 0.08);
+  for (const o of cars) {
+    if (o === c || o.state !== 'live') continue;
+    const dx = o.x - c.x, dz = o.z - c.z, d = Math.hypot(dx, dz);
+    if (d > 1e-3 && d < 9) { const k = 16 * (1 - d / 9); o.vx += dx / d * k; o.vz += dz / d * k; }
+  }
+  pop('BOOM', c.x, 2.8, c.z, '#ffa040', 34);
+  const killer = c.lastHit >= 0 ? cars[c.lastHit] : null;
+  if (killer) {
+    killer.kills++;
+    if (killer.i === 0) {
+      const pay = Math.round(c.liveOdds * 100);
+      score += pay;
+      saveBest();
+      pop('+' + pay, c.x, 4, c.z, '#ffe066', 28);
+      blip(660, 0.12, 'triangle', 0.15); blip(990, 0.18, 'triangle', 0.12, 1, 0.08);
+      if (c.liveOdds >= 3) {
+        banner(`CROWD GOES WILD! ${c.liveOdds.toFixed(1)}x`, '#ffe066', 1.6);
+        blip(330, 0.35, 'sawtooth', 0.1, 1.8, 0.1);
+        shake = Math.max(shake, 1.2);
+      }
+    }
+  }
+  if (c.i === 0) overT = 1.3;
+}
+
+// ---- AI / input ----
+function playerInput() {
+  return {
+    thr: held('KeyW', 'ArrowUp') ? 1 : held('KeyS', 'ArrowDown') ? -1 : 0,
+    str: (held('KeyD', 'ArrowRight') ? 1 : 0) - (held('KeyA', 'ArrowLeft') ? 1 : 0),
+    boost: held('Space')
+  };
+}
+function held(...codes) { return codes.some(k => keys[k]); }
+
+function aiInput(c, dt) {
+  c.aiT -= dt;
+  const others = cars.filter(o => o !== c && o.state === 'live');
+  if (c.aiT <= 0 || !c.aiTo || c.aiTo.state !== 'live') {
+    c.aiT = rnd(1.2, 2.2);
+    if (!others.length) c.aiTo = null;
+    else {
+      const r = Math.random();
+      const leader = others.reduce((a, b) => (b.kills > a.kills || (b.kills === a.kills && b.hp > a.hp)) ? b : a);
+      const weak = others.reduce((a, b) => (b.hp < a.hp ? b : a));
+      const near = others.reduce((a, b) => (Math.hypot(b.x - c.x, b.z - c.z) < Math.hypot(a.x - c.x, a.z - c.z) ? b : a));
+      c.aiTo = r < 0.4 ? leader : r < 0.7 ? weak : near;
+    }
+  }
+  const t = c.aiTo;
+  if (!t) return { thr: 0, str: 0, boost: false };
+  let tx = t.x, tz = t.z;
+  if (Math.abs(c.x) > ARENA - 7 || Math.abs(c.z) > ARENA - 7) { tx = 0; tz = 0; } // steer away from walls
+  const diff = wrap(Math.atan2(tx - c.x, tz - c.z) - c.h);
+  const dist = Math.hypot(tx - c.x, tz - c.z);
+  return { thr: 1, str: clamp(diff * 2.5, -1, 1), boost: Math.abs(diff) < 0.25 && dist > 12 && c.boostE > 40 };
+}
+
+// ---- odds ----
+function updateOdds() {
+  let S = 0;
+  for (const c of cars) if (c.state === 'live') S += c.hp * (1 + 0.3 * c.kills);
+  for (const c of cars) if (c.state === 'live') {
+    c.odds = clamp(S / (c.hp * (1 + 0.3 * c.kills)) * 0.95, 1.1, 25);
+    c.liveOdds = c.odds;
+  }
+}
+function renderBoard() {
+  const live = cars.filter(c => c.state === 'live').sort((a, b) => a.odds - b.odds);
+  const fav = live[0];
+  const rows = cars.slice().sort((a, b) => (a.state === 'live' ? a.odds : 99) - (b.state === 'live' ? b.odds : 99));
+  $('odds').innerHTML = '<b>ODDS</b>' + rows.map(c =>
+    `<div class="row"><span><i class="dot" style="background:${CSS[c.i]}"></i>${c.name}${c.i === 0 ? ' (you)' : ''}</span>` +
+    `<span>${c.state === 'live' ? c.odds.toFixed(1) + 'x' : 'OUT'}</span></div>`).join('');
+  cars.forEach(c => { c.mark.visible = c === fav && live.length > 1; });
+}
+
+// ---- feedback ----
+function banner(text, color, secs) {
+  const b = $('banner');
+  b.textContent = text; b.style.color = color; b.style.opacity = 1; bannerT = secs;
+}
+const tmpV = new THREE.Vector3();
+function pop(text, x, y, z, color, size) {
+  tmpV.set(x, y, z).project(cam);
+  const d = document.createElement('div');
+  d.className = 'pop';
+  d.textContent = text;
+  d.style.color = color; d.style.fontSize = size + 'px';
+  d.style.left = ((tmpV.x + 1) / 2 * innerWidth) + 'px';
+  d.style.top = ((1 - tmpV.y) / 2 * innerHeight) + 'px';
+  document.body.appendChild(d);
+  requestAnimationFrame(() => { d.style.transform = 'translate(-50%,-150%)'; d.style.opacity = 0; });
+  setTimeout(() => d.remove(), 850);
+}
+let AC = null;
+function unlock() {
+  try { AC = AC || new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === 'suspended') AC.resume(); } catch (e) {}
+}
+function blip(f, d, type = 'square', v = 0.12, slide = 1, delay = 0) {
+  if (!AC) return;
+  try {
+    const t = AC.currentTime + delay, o = AC.createOscillator(), g = AC.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(f, t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(30, f * slide), t + d);
+    g.gain.setValueAtTime(v, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + d);
+    o.connect(g); g.connect(AC.destination);
+    o.start(t); o.stop(t + d + 0.02);
+  } catch (e) {}
+}
+function saveBest() {
+  best = Math.max(best, score);
+  try { localStorage.setItem('derbyOddsBest', String(best)); } catch (e) {}
+}
+
+// ---- flow ----
+const overEl = $('over');
+function showOver() {
+  gameOver = true; endT = 0; saveBest();
+  overEl.innerHTML = `RUN OVER<br><span style="font-size:18px">Score ${score} · Best ${best}</span><br><span style="font-size:16px">Press R or click to restart</span>`;
+  overEl.style.display = 'flex';
+}
+function restart() {
+  score = 0; round = 1; gameOver = false;
+  overEl.style.display = 'none';
+  startRound();
+}
+addEventListener('keydown', e => {
+  unlock();
+  keys[e.code] = true;
+  if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+  if (e.code === 'KeyR' && !e.repeat) restart();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+addEventListener('pointerdown', () => { unlock(); if (gameOver) restart(); });
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix();
+});
+
+function sim(dt) {
+  if (overT > 0 && (overT -= dt) <= 0) showOver();
+  if (endT > 0 && !gameOver && (endT -= dt) <= 0) { round++; startRound(); }
+  updateOdds();
+  for (const c of cars) {
+    if (c.state === 'live') {
+      const inp = c.i === 0 ? playerInput() : aiInput(c, dt);
+      const boost = inp.boost && inp.thr > 0 && c.boostE > 0;
+      c.boostE = boost ? Math.max(0, c.boostE - 35 * dt) : Math.min(100, c.boostE + 12 * dt);
+      const r = drive(c, dt, inp.thr, inp.str, boost);
+      if (r.drift > 5 && r.speed > 6 && Math.random() < 0.5)
+        spawnP(c.x - Math.sin(c.h) * 1.4, 0.3, c.z - Math.cos(c.h) * 1.4, 0xb8c0cc, 1, 0.6, 0.6, 0.4, 0.3);
+      if (c.hp < 40 && Math.random() < 6 * dt) spawnP(c.x, 1.6, c.z, 0x333a44, 1, 0.5, 1.0, 0.5, 1.0);
+    } else if (c.state === 'smoke') {
+      c.t += dt;
+      const f = Math.exp(-1.5 * dt);
+      c.vx *= f; c.vz *= f; c.x += c.vx * dt; c.z += c.vz * dt;
+      if (Math.random() < 10 * dt) spawnP(c.x, 1.4, c.z, 0x333a44, 1, 0.5, 1.2, 0.6, 1.2);
+    }
+    if (c.state !== 'gone') { bounds(c); c.g.position.set(c.x, 0, c.z); c.g.rotation.y = c.h; }
+    if (c.flash > 0 && (c.flash -= dt) <= 0) c.mat.emissive.setRGB(0, 0, 0);
+    if (c.mark.visible) c.mark.rotation.y += 3 * dt;
+  }
+  for (let i = 0; i < N; i++)
+    for (let j = i + 1; j < N; j++)
+      if (cars[i].state === 'live' && cars[j].state === 'live') collide(cars[i], cars[j]);
+  for (const c of cars) if (c.state === 'smoke' && c.t >= 1.1) explode(c);
+
+  if (!roundOver) {
+    roundT += dt;
+    if (roundT > SUDDEN_AFTER && (sdT -= dt) <= 0) { // sudden death keeps rounds from stalling
+      sdT = 3;
+      const live = cars.filter(c => c.state === 'live');
+      if (live.length > 1) {
+        const w = live.reduce((a, b) => (b.hp < a.hp ? b : a));
+        w.hp = 0; w.state = 'smoke'; w.t = 0; w.lastHit = -1;
+        pop('SUDDEN DEATH', w.x, 3, w.z, '#ff8080', 24);
+      }
+    }
+    const live = cars.filter(c => c.state === 'live');
+    if (live.length <= 1 && !cars.some(c => c.state === 'smoke')) {
+      roundOver = true; endT = 2.4;
+      const w = live[0];
+      if (w && w.i === 0) {
+        const bonus = 300 * round;
+        score += bonus; saveBest();
+        banner(`ROUND WON +${bonus}`, '#7f7', 2.2);
+        blip(523, 0.15, 'triangle', 0.15); blip(784, 0.3, 'triangle', 0.15, 1, 0.12);
+      } else if (w) banner(`${w.name} WINS THE ROUND`, CSS[w.i], 2.2);
+      else banner('DRAW', '#ccc', 2.2);
+    }
+  }
+  if ((boardT -= dt) <= 0) { boardT = 0.2; renderBoard(); }
+}
+
+function camera(dt) {
+  const p = cars[0];
+  camGoal.set(p.x, 16, p.z - 12);
+  camBase.lerp(camGoal, 1 - Math.exp(-5 * dt));
+  const s = shake * 1.2;
+  shakeV.set(rnd(-s, s), rnd(-s, s) * 0.5, rnd(-s, s));
+  cam.position.copy(camBase).add(shakeV);
+  cam.lookAt(p.x, 0.5, p.z);
+}
+function hud() {
+  const p = cars[0];
+  $('score').textContent = `SCORE ${score}  ·  BEST ${Math.max(best, score)}`;
+  $('round').textContent = `ROUND ${round}`;
+  $('hp').style.width = Math.max(0, p.hp) + '%';
+  $('bst').style.width = p.boostE + '%';
+}
+function step(dt) {
+  updateP(dt);
+  shake *= Math.exp(-8 * dt);
+  if (bannerT > 0 && (bannerT -= dt) <= 0) $('banner').style.opacity = 0;
+  if (hitstop > 0) hitstop -= dt; else sim(dt);
+  camera(dt);
+  hud();
+}
+
+// ---- loop: rAF scheduled first, dt clamped, per-frame try/catch ----
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = clamp((now - last) / 1000, 0, 0.05);
+  last = now;
+  try { step(dt); } catch (e) { console.error(e); }
+  try { renderer.render(scene, cam); } catch (e) { console.error(e); }
+}
+startRound();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

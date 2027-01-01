@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Game Jam — Prototype Catalog</title>
+<style>
+:root{--bg:#0f1115;--card:#181b22;--line:#2a2f3a;--text:#e8eaf0;--dim:#9aa1b2;--acc:#ffb347;--a2:#6cc4ff;--a3:#b48cff;--ok:#7ed491}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{padding:40px 24px 16px;max-width:1200px;margin:auto}
+h1{margin:0 0 6px;font-size:30px;letter-spacing:.5px}
+header p{margin:0;color:var(--dim);max-width:760px}
+.bar{max-width:1200px;margin:auto;padding:8px 24px 20px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.chip{background:var(--card);border:1px solid var(--line);color:var(--text);padding:6px 12px;border-radius:999px;cursor:pointer;font:inherit;font-size:13px}
+.chip.on{background:var(--acc);color:#1a1205;border-color:var(--acc)}
+input{background:var(--card);border:1px solid var(--line);color:var(--text);padding:7px 12px;border-radius:8px;font:inherit;margin-left:auto;min-width:200px}
+main{max-width:1200px;margin:auto;padding:0 24px 60px}
+h2{font-size:14px;text-transform:uppercase;letter-spacing:1.5px;color:var(--dim);margin:28px 0 4px;font-weight:600}
+.rnote{color:var(--dim);font-size:13px;margin:0 0 12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:8px;transition:transform .12s,border-color .12s}
+.card:hover{transform:translateY(-2px);border-color:#3b4252}
+.top{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.num{color:var(--dim);font-size:12px;font-variant-numeric:tabular-nums}
+.card h3{margin:0;font-size:18px}
+.desc{color:var(--dim);font-size:14px;flex:1}
+.tags{display:flex;gap:6px;flex-wrap:wrap}
+.tag{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--dim)}
+.t3d{color:var(--a2);border-color:#2b5470}.tfp{color:var(--a3);border-color:#4a3a70}.tfav{color:var(--ok);border-color:#2f5a3a}.tv2{color:var(--acc);border-color:#6a4a20}
+.links{display:flex;gap:8px;flex-wrap:wrap}
+.links a{font-size:13px;color:var(--dim);text-decoration:none;border:1px solid var(--line);padding:4px 10px;border-radius:6px}
+.links a.play{background:var(--acc);color:#1a1205;border-color:var(--acc);font-weight:600}
+.links a:hover{border-color:var(--dim)}
+footer{color:var(--dim);font-size:13px;text-align:center;padding:20px}
+</style>
+</head>
+<body>
+<header>
+<h1>AI Game Jam — Prototype Catalog</h1>
+<p>Fast, throwaway playable prototypes built by AI agents (Claude): a smart model writes a short brief, then Haiku builds each game as a single HTML file. Most themes were seeded from random Wikipedia articles. 3D games load three.js from a CDN and need an internet connection.</p>
+</header>
+<div class="bar" id="bar"></div>
+<main id="main"></main>
+<footer>Built with Claude Code · each folder has a BRIEF.md with the original design prompt</footer>
+<script>
+const ROUNDS={
+1:'Round 1: first experiment',
+2:'Round 2: random seeds + random mechanics',
+3:'Round 3: intuitive, real-time only',
+4:'Round 4: deeper concepts, combat, first-person',
+5:'Round 5: original mechanics as mini-campaigns (beginning → finale → ending)'};
+// [folder, title, round, description, tags, extra links]
+const G=[
+['01-route-548','Route 548',1,'Turn-based road tiles on Jupiter’s shifting wind bands.',[],[['Opus build','index-opus.html']]],
+['02-degree-duel','Degree Duel',2,'Claim graph edges against an AI; completing a node grants another turn.',[],[]],
+['03-circular-economy','Circular',2,'Merge recyclables on a spinning conveyor ring before landfill fills.',[],[]],
+['04-murex','Murex',2,'Stealthy predatory sea snail: vision cones, seaweed and slime trails.',[],[['Opus build','index-opus.html']]],
+['05-quiet-zone','Quiet Zone',2,'Tower defense for a radio telescope where your own towers add noise.',[],[]],
+['06-oak-fling','Oak Fling',2,'Slingshot acorns to grow an oak forest; new oaks become launch points.',['fav'],[]],
+['07-valley-line','Valley Line',3,'Mine-cart lane-switching ride down a Welsh valley.',['3d'],[]],
+['08-salt-herd','Salt Herd',3,'Sheepdog herding goats into a pen before a sandstorm.',['3d'],[]],
+['09-signal-surfer','Signal Surfer',3,'Ride a beat-synced radio waveform with the mouse.',['fav'],[]],
+['10-hurdle-hurl','Hurdle Hurl',3,'Grab and throw junk into rival lanes during a sprint.',[],[]],
+['11-lantern-fling','Lantern Fling',3,'Fling lanterns to keep village windows lit; hits spread light to neighbors.',[],[]],
+['12-potter-wasp','Potter Wasp',4,'Wasp vs a giant spider boss; cut web strands to reshape the arena.',['3d','v2'],[['v1','index-v1.html']]],
+['13-flail-island','Flail Island',4,'Momentum flail melee on a raft: ring-outs and flanking shields.',[],[]],
+['14-low-signal','Low Signal',4,'Green phone-LCD shooter; captured masts raise your resolution.',['3d','fp'],[]],
+['15-foundry-blade','Foundry Blade',4,'Four-direction parry and slash vs foundry automatons.',['3d','fp','v2','fav'],[['v1','index-v1.html']]],
+['16-derby-odds','Derby Odds',4,'Car derby where kill payouts follow live betting odds.',['3d'],[]],
+['17-sabotage','Sabotage',4,'Top-down stealth-action: takedowns, bodies, a loud pistol, plant charges.',[],[]],
+['18-cavalry-charge','Cavalry Charge',4,'Lead a cavalry wedge; momentum charges, avoid bayonet squares.',['3d'],[]],
+['19-bounce-duel','Bounce Duel',4,'One ricocheting bolt each vs an AI: recall, deflect, charge shots, modifiers.',['v2','fav'],[['v1','index-v1.html']]],
+['20-bid-war','Bid War',4,'Real-time auctions of leaked files; read AI tells, pump your own lots.',[],[]],
+['21-barricade','Barricade',4,'Drag furniture to block doors while firing a shotgun on a horror film set.',[],[]],
+['22-bleed','Bleed',5,'You are a drop of dye; staining converts creatures but costs your size.',[],[]],
+['23-dune-sculptor','Dune Sculptor',5,'Be the wind: reshape dunes to guide an auto-walking pilgrim.',['3d'],[]],
+['24-karma-trail','Karma Trail',5,'Your 2-second-delayed shadow retraces your path and kills enemies.',[],[]],
+['25-bell','Bell',5,'Ringing a handbell freezes time within earshot; loud rings attract.',['3d','fp'],[]],
+['27-shadow-self','Shadow Self',5,'Lantern position controls your shadow-self on the back wall.',[],[]],
+['28-swing-vote','Swing Vote',5,'Real-time opinion contagion through a crowd; seed cascades.',[],[]],
+['29-pukara','Pukara',5,'Defeated enemies become stone blocks for your fortress.',['3d'],[]],
+['30-frequency','Frequency',5,'A radio dial sets what is solid; tune walls and enemies in and out.',[],[]],
+['31-evergreen','Evergreen',5,'Throw seeds that grow into platforms, then age and crumble.',['3d'],[]],
+];
+const TAGN={'3d':['3D','t3d'],fp:['First-person','tfp'],fav:['Playtest pick','tfav'],v2:['Updated','tv2']};
+const FILTERS=[['all','All'],['2d','2D'],['3d','3D'],['fp','First-person'],['fav','Playtest picks']];
+let filter='all',q='';
+const bar=document.getElementById('bar'),main=document.getElementById('main');
+FILTERS.forEach(([k,l])=>{const b=document.createElement('button');b.className='chip'+(k==='all'?' on':'');b.textContent=l;b.onclick=()=>{filter=k;[...bar.querySelectorAll('.chip')].forEach(c=>c.classList.toggle('on',c===b));render()};bar.appendChild(b)});
+const inp=document.createElement('input');inp.placeholder='Search…';inp.oninput=()=>{q=inp.value.toLowerCase();render()};bar.appendChild(inp);
+const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function ok(g){const t=g[4];if(filter==='2d'&&t.includes('3d'))return false;if(!['all','2d'].includes(filter)&&!t.includes(filter))return false;return !q||(g[1]+' '+g[3]).toLowerCase().includes(q)}
+function render(){
+  let h='';
+  for(const r of [5,4,3,2,1]){
+    const gs=G.filter(g=>g[2]===r&&ok(g));if(!gs.length)continue;
+    h+=`<h2>${esc(ROUNDS[r].split(':')[0])}</h2><p class="rnote">${esc(ROUNDS[r].split(': ')[1])}</p><div class="grid">`;
+    for(const g of gs){
+      const tags=g[4].map(t=>`<span class="tag ${TAGN[t][1]}">${TAGN[t][0]}</span>`).join('')||'<span class="tag">2D</span>';
+      const extra=g[5].map(([l,f])=>`<a href="${g[0]}/${f}">${esc(l)}</a>`).join('');
+      h+=`<div class="card"><div class="top"><h3>${esc(g[1])}</h3><span class="num">#${g[0].slice(0,2)}</span></div><div class="desc">${esc(g[3])}</div><div class="tags">${tags}</div><div class="links"><a class="play" href="${g[0]}/">Play</a>${extra}<a href="https://github.com/vinceTheProgrammer/ai-game-jam-prototypes/blob/main/${g[0]}/BRIEF.md">Brief</a></div></div>`;
+    }
+    h+='</div>';
+  }
+  main.innerHTML=h||'<p class="rnote">No matches.</p>';
+}
+render();
+</script>
+</body>
+</html>

@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Murex</title>
+<style>body{margin:0;background:#061018;display:flex;justify-content:center;align-items:center;height:100vh;font-family:sans-serif}canvas{box-shadow:0 0 30px #000}</style>
+</head><body><canvas id="c" width="900" height="600"></canvas>
+<script>
+const C=document.getElementById('c'),X=C.getContext('2d'),W=900,H=600,TAU=Math.PI*2;
+const K={};
+onkeydown=e=>{K[e.code]=1;if(e.code.startsWith('Arrow')||e.code=='Space')e.preventDefault()};
+onkeyup=e=>{K[e.code]=0};
+onblur=()=>{for(const k in K)K[k]=0};
+const R=(a,b)=>a+Math.random()*(b-a),D=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const angDiff=(a,b)=>{let d=(b-a)%TAU;if(d>Math.PI)d-=TAU;if(d<-Math.PI)d+=TAU;return d};
+function segD(p,a,b){const dx=b.x-a.x,dy=b.y-a.y,l=dx*dx+dy*dy;let t=l?((p.x-a.x)*dx+(p.y-a.y)*dy)/l:0;t=clamp(t,0,1);return Math.hypot(p.x-a.x-t*dx,p.y-a.y-t*dy)}
+const CONE_R=160,CONE_A=Math.PI/6,SPEED=60,DRILL=2,TRAIL_LIFE=4;
+let level=1,S=null,time=0,banner='',bannerT=0;
+
+function mkWeed(x,y,r){return{x,y,r,b:Array.from({length:14},()=>[R(0,TAU),R(0.2,0.95),R(0,6),R(14,30)])}}
+function gen(n){
+  const nc=Math.min(4,1+n),nk=Math.min(8,4+n);
+  let weeds,crabs,p,safe=false;
+  for(let tries=0;tries<400&&!safe;tries++){
+    weeds=[];const nw=4+(Math.random()*3|0);
+    for(let i=0;i<nw;i++)weeds.push(mkWeed(R(70,W-70),R(70,H-70),R(35,58)));
+    crabs=[];
+    for(let i=0;i<nc;i++){
+      const cx=R(130,W-130),cy=R(130,H-130),m=3+(Math.random()*2|0),rad=R(70,150),o=R(0,TAU),wp=[];
+      for(let j=0;j<m;j++){const a=o+j*TAU/m+R(-.3,.3);wp.push({x:clamp(cx+Math.cos(a)*rad,25,W-25),y:clamp(cy+Math.sin(a)*rad,25,H-25)})}
+      const a0=Math.atan2(wp[1].y-wp[0].y,wp[1].x-wp[0].x);
+      crabs.push({x:wp[0].x,y:wp[0].y,a:a0,wp,wi:1,mode:'patrol',tt:0,cool:0,ph:R(0,6)});
+    }
+    p={x:R(40,W-40),y:R(40,H-40)};
+    // spawn must be well outside every crab's patrol corridor (cone reach + margin)
+    safe=crabs.every(c=>c.wp.every((w,j)=>segD(p,w,c.wp[(j+1)%c.wp.length])>CONE_R+70));
+  }
+  if(!safe)weeds.push(mkWeed(p.x,p.y,50)); // fallback: spawn hidden in seaweed
+  const clams=[];
+  for(let i=0,t=0;clams.length<nk&&t<2000;t++){
+    const q={x:R(30,W-30),y:R(30,H-30),r:R(0,TAU)};
+    if(D(q,p)>90&&clams.every(k=>D(k,q)>55))clams.push(q);
+  }
+  return{p:{x:p.x,y:p.y,a:0,prog:0,clam:null,lastT:{x:p.x,y:p.y}},weeds,crabs,clams,trail:[],det:0,grace:2,total:clams.length};
+}
+function startLevel(msg){S=gen(level);banner=msg;bannerT=2.2}
+startLevel('Level 1 — eat the clams, avoid the crabs');
+
+function update(dt){
+  time+=dt;bannerT-=dt;
+  const p=S.p;S.grace-=dt;
+  let mx=(K.KeyD||K.ArrowRight?1:0)-(K.KeyA||K.ArrowLeft?1:0),my=(K.KeyS||K.ArrowDown?1:0)-(K.KeyW||K.ArrowUp?1:0);
+  const moving=mx||my;
+  if(moving){
+    const l=Math.hypot(mx,my);p.x=clamp(p.x+mx/l*SPEED*dt,12,W-12);p.y=clamp(p.y+my/l*SPEED*dt,12,H-12);
+    p.a=Math.atan2(my,mx);p.prog=0;p.clam=null;
+    if(D(p,p.lastT)>8){S.trail.push({x:p.x,y:p.y,t:time});p.lastT={x:p.x,y:p.y}}
+  }
+  S.trail=S.trail.filter(q=>time-q.t<TRAIL_LIFE);
+  // drilling
+  const near=S.clams.find(k=>D(k,p)<18);
+  if(K.Space&&!moving&&near){
+    if(p.clam!==near){p.clam=near;p.prog=0}
+    p.prog+=dt;
+    if(p.prog>=DRILL){S.clams.splice(S.clams.indexOf(near),1);p.prog=0;p.clam=null;
+      if(!S.clams.length){level++;startLevel('Level '+level);return}}
+  }else{p.prog=0;p.clam=null}
+  const drilling=p.prog>0;
+  // crabs
+  for(const c of S.crabs){
+    c.cool-=dt;c.ph+=dt;
+    let tx=null,ty=null,spd=42,turn=3;
+    if(drilling&&D(c,p)<200){
+      // noise: turn slowly toward the snail, stay put
+      const ta=Math.atan2(p.y-c.y,p.x-c.x);c.a+=clamp(angDiff(c.a,ta),-0.9*dt,0.9*dt);c.heard=1;continue;
+    }
+    c.heard=0;
+    if(c.mode=='trail'){
+      const nxt=S.trail.find(q=>q.t>c.tt);
+      if(!nxt){c.mode='patrol';c.cool=2;}
+      else{tx=nxt.x;ty=nxt.y;spd=52;if(Math.hypot(tx-c.x,ty-c.y)<6)c.tt=nxt.t}
+    }
+    if(c.mode=='patrol'){
+      let w=c.wp[c.wi];
+      if(D(c,w)<6){c.wi=(c.wi+1)%c.wp.length;w=c.wp[c.wi]}
+      tx=w.x;ty=w.y;
+      if(c.cool<=0)for(const q of S.trail)if(time-q.t<TRAIL_LIFE*0.85&&D(q,c)<14){c.mode='trail';c.tt=q.t;break}
+    }
+    if(tx!==null){
+      const ta=Math.atan2(ty-c.y,tx-c.x),d=angDiff(c.a,ta);c.a+=clamp(d,-turn*dt,turn*dt);
+      const f=Math.max(0,Math.cos(d))*spd*dt,dist=Math.hypot(tx-c.x,ty-c.y),s=Math.min(f,dist);
+      if(dist>0){c.x+=(tx-c.x)/dist*s;c.y+=(ty-c.y)/dist*s}
+    }
+  }
+  // detection
+  S.hidden=S.weeds.some(w=>D(w,p)<w.r-4);
+  let seen=false;
+  if(!S.hidden&&S.grace<=0)for(const c of S.crabs){
+    const d=D(c,p);c.sees=d<CONE_R&&Math.abs(angDiff(c.a,Math.atan2(p.y-c.y,p.x-c.x)))<CONE_A;
+    if(c.sees)seen=true;
+  }else for(const c of S.crabs)c.sees=false;
+  S.det=seen?S.det+dt:Math.max(0,S.det-dt*0.6);
+  if(S.det>=1){startLevel('Caught! Level '+level+' restarts');}
+}
+
+function drawWeed(w){
+  X.fillStyle='rgba(30,90,40,0.55)';X.beginPath();X.arc(w.x,w.y,w.r,0,TAU);X.fill();
+  X.lineCap='round';
+  for(const [a,d,ph,len] of w.b){
+    const bx=w.x+Math.cos(a)*w.r*d,by=w.y+Math.sin(a)*w.r*d,sw=Math.sin(time*1.5+ph)*6;
+    X.strokeStyle='rgba(70,170,70,0.85)';X.lineWidth=4;X.beginPath();X.moveTo(bx,by+len/2);
+    X.quadraticCurveTo(bx+sw,by,bx+sw*1.5,by-len/2);X.stroke();
+  }
+}
+function drawClam(k){
+  X.save();X.translate(k.x,k.y);X.rotate(k.r);
+  X.fillStyle='#d9c6a5';X.strokeStyle='#8a7350';X.lineWidth=1.5;
+  X.beginPath();X.ellipse(0,0,11,8,0,0,TAU);X.fill();X.stroke();
+  for(let i=-2;i<=2;i++){X.beginPath();X.moveTo(0,7);X.lineTo(i*4,-7);X.stroke()}
+  X.restore();
+}
+function drawCrab(c){
+  X.fillStyle=c.sees?'rgba(255,60,40,0.28)':c.mode=='trail'?'rgba(255,200,60,0.2)':'rgba(255,240,180,0.13)';
+  X.beginPath();X.moveTo(c.x,c.y);X.arc(c.x,c.y,CONE_R,c.a-CONE_A,c.a+CONE_A);X.closePath();X.fill();
+  X.save();X.translate(c.x,c.y);X.rotate(c.a);
+  X.strokeStyle='#7a2010';X.lineWidth=2.5;
+  for(let s=-1;s<=1;s+=2)for(let i=0;i<3;i++){const wig=Math.sin(c.ph*10+i)*2;
+    X.beginPath();X.moveTo(-4+i*4,s*7);X.lineTo(-8+i*5+wig,s*17);X.stroke()}
+  X.fillStyle='#c0391b';X.beginPath();X.ellipse(0,0,10,13,0,0,TAU);X.fill();
+  for(let s=-1;s<=1;s+=2){X.beginPath();X.arc(15,s*9,5,0,TAU);X.fill()}
+  X.fillStyle='#111';X.beginPath();X.arc(8,-4,2,0,TAU);X.arc(8,4,2,0,TAU);X.fill();
+  X.restore();
+  if(c.heard){X.fillStyle='#fd4';X.font='bold 16px sans-serif';X.fillText('?',c.x-4,c.y-20)}
+  if(c.mode=='trail'){X.fillStyle='#fc4';X.font='bold 14px sans-serif';X.fillText('~',c.x-4,c.y-20)}
+}
+function drawSnail(p){
+  X.save();X.globalAlpha=S.hidden?0.5:1;X.translate(p.x,p.y);X.rotate(p.a);
+  X.fillStyle='#b9a0c9';X.beginPath();X.ellipse(2,0,13,6,0,0,TAU);X.fill();
+  X.strokeStyle='#b9a0c9';X.lineWidth=1.5;X.beginPath();X.moveTo(13,-2);X.lineTo(19,-6);X.moveTo(13,2);X.lineTo(19,6);X.stroke();
+  X.fillStyle='#e9d8c0';X.strokeStyle='#7b5a3a';X.lineWidth=2;
+  X.beginPath();X.arc(-2,0,9,0,TAU);X.fill();X.stroke();
+  X.beginPath();for(let t=0;t<12;t+=0.3){const r=8-t*0.6;X.lineTo(-2+Math.cos(t)*r,Math.sin(t)*r)}X.stroke();
+  for(let i=0;i<6;i++){const a=i*TAU/6;X.beginPath();X.moveTo(-2+Math.cos(a)*9,Math.sin(a)*9);X.lineTo(-2+Math.cos(a)*13,Math.sin(a)*13);X.stroke()}
+  X.restore();
+  if(p.prog>0){X.strokeStyle='#ffe066';X.lineWidth=4;X.beginPath();X.arc(p.x,p.y,22,-Math.PI/2,-Math.PI/2+TAU*p.prog/DRILL);X.stroke();
+    X.strokeStyle='rgba(255,224,102,0.3)';X.lineWidth=1;X.beginPath();X.arc(p.x,p.y,200,0,TAU);X.stroke()}
+}
+function draw(){
+  const g=X.createLinearGradient(0,0,0,H);g.addColorStop(0,'#1d4a5c');g.addColorStop(1,'#2f5a4e');
+  X.fillStyle=g;X.fillRect(0,0,W,H);
+  X.fillStyle='rgba(230,210,160,0.06)';
+  for(let i=0;i<60;i++){X.beginPath();X.arc((i*137.5)%W,(i*91.3)%H,3+(i%5)*3,0,TAU);X.fill()}
+  for(const q of S.trail){const a=1-(time-q.t)/TRAIL_LIFE;X.fillStyle='rgba(210,230,255,'+(0.35*a)+')';X.beginPath();X.arc(q.x,q.y,4,0,TAU);X.fill()}
+  S.clams.forEach(drawClam);
+  drawSnail(S.p);
+  S.weeds.forEach(drawWeed);
+  S.crabs.forEach(drawCrab);
+  // HUD
+  X.fillStyle='rgba(0,0,0,0.45)';X.fillRect(0,0,W,30);
+  X.fillStyle='#fff';X.font='15px sans-serif';
+  X.fillText('Level '+level+'   Clams left: '+S.clams.length+'/'+S.total+(S.hidden?'   [hidden]':''),10,20);
+  X.fillText('Detection',620,20);X.strokeStyle='#fff';X.lineWidth=1;X.strokeRect(700,9,180,13);
+  X.fillStyle=S.det>0.6?'#f44':'#fb3';X.fillRect(701,10,178*Math.min(1,S.det),11);
+  X.fillStyle='rgba(255,255,255,0.6)';X.font='12px sans-serif';
+  X.fillText('WASD/Arrows move · stand on a clam and hold SPACE 2s to drill · hide in seaweed · crabs follow fresh slime',10,H-10);
+  if(bannerT>0){X.globalAlpha=Math.min(1,bannerT);X.fillStyle='rgba(0,0,0,0.5)';X.fillRect(0,H/2-35,W,60);
+    X.fillStyle='#fff';X.font='bold 26px sans-serif';X.textAlign='center';X.fillText(banner,W/2,H/2+4);X.textAlign='left';X.globalAlpha=1}
+}
+let last=performance.now();
+function loop(now){
+  requestAnimationFrame(loop);
+  const dt=Math.min(0.05,Math.max(0,(now-last)/1000)||0);last=now;
+  try{update(dt);draw()}catch(e){console.error(e)}
+}
+requestAnimationFrame(loop);
+</script></body></html>

@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lantern Fling</title>
+<style>
+html,body{margin:0;height:100%;background:#07071a;display:flex;align-items:center;justify-content:center;overflow:hidden}
+canvas{display:block;width:min(100vw,calc(100vh*1.6));height:auto;touch-action:none;cursor:grab;user-select:none}
+</style>
+</head>
+<body>
+<canvas id="c" width="960" height="600"></canvas>
+<script>
+(() => {
+"use strict";
+const W = 960, H = 600, LX = W / 2, LY = H - 60;
+const SLOTS = 16, ORDER = [1, 4, 7, 10, 13, 15, 0, 3, 6, 9, 12, 14, 2, 5, 8, 11];
+const GRAV = 150, KICK = 4.5, MAX_PULL = 130, RELOAD = 0.4, BEST_KEY = "lanternfling-best";
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const hillY = x => 330 + 30 * Math.sin(x * 0.008);
+const bgStars = Array.from({ length: 70 }, () => ({ x: rnd(0, W), y: rnd(0, H * 0.6), ph: rnd(0, 6.3) }));
+let best = 0;
+try { best = Math.floor(+localStorage.getItem(BEST_KEY)) || 0; } catch (e) {}
+
+let audio = null;
+function getAudio() {
+  if (!audio) { try { audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  return audio;
+}
+function blip(freq, dur, type, vol) {
+  const a = getAudio();
+  if (!a) return;
+  try {
+    const t = a.currentTime, o = a.createOscillator(), g = a.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(a.destination); o.start(t); o.stop(t + dur);
+  } catch (e) {}
+}
+
+let S = null, houses = [];
+
+function newGame() {
+  houses = [];
+  for (let i = 0; i < SLOTS; i++) {
+    const x = 50 + i * ((W - 100) / (SLOTS - 1)) + rnd(-6, 6);
+    const row = i % 3;
+    houses.push({ x, w: rnd(40, 52), h: rnd(40, 62), row, base: hillY(x) - row * 34 + rnd(-5, 5), active: false, light: 1, spawnT: 1 });
+  }
+  S = { t: 0, over: false, dark: 0, activated: 0, nextWave: 20, nextMoth: 30, reload: 0, shake: 0,
+        lanterns: [], stars: [], moths: [], parts: [], pops: [], dragging: false, pointer: null };
+  activate(6);   // always starts with six lit houses, so the player is never stuck dark
+  addMoth(); addMoth();
+}
+function activate(n) {
+  for (let k = 0; k < n && S.activated < SLOTS; k++) {
+    const h = houses[ORDER[S.activated++]];
+    h.active = true; h.light = rnd(0.7, 1); h.spawnT = 0;
+  }
+}
+function addMoth() {
+  S.moths.push({ cx: rnd(120, W - 120), cy: rnd(90, 260), A: rnd(100, 200), B: rnd(30, 70), w: rnd(0.5, 1), ph: rnd(0, 6.3), x: 0, y: 0 });
+}
+function pop(x, y, text, color) { S.pops.push({ x, y, text, color, life: 0.9 }); }
+function burst(x, y, color, n) {
+  for (let i = 0; i < n && S.parts.length < 400; i++) {
+    const a = rnd(0, 6.3), sp = rnd(40, 220), life = rnd(0.4, 0.9);
+    S.parts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60, life, max: life, color });
+  }
+}
+function relight(h) {
+  const i = houses.indexOf(h), nb = [];
+  h.light = 1;
+  for (let j = i - 1; j >= 0; j--) if (houses[j].active) { nb.push(houses[j]); break; }
+  for (let j = i + 1; j < houses.length; j++) if (houses[j].active) { nb.push(houses[j]); break; }
+  for (const n of nb) { n.light = Math.min(1, n.light + 0.3); pop(n.x, n.base - n.h - 30, "+30%", "#ffe9a8"); }
+  burst(h.x, h.base - h.h / 2, "#ffd166", 22);
+  pop(h.x, h.base - h.h - 34, "RELIT", "#ffd166");
+  S.shake = Math.max(S.shake, 6);
+  blip(660, 0.12, "triangle", 0.05);
+}
+function pullVec(p) {
+  let dx = LX - p.x, dy = LY - p.y;
+  const len = Math.hypot(dx, dy);
+  if (len > MAX_PULL) { dx *= MAX_PULL / len; dy *= MAX_PULL / len; }
+  return { x: dx, y: dy };
+}
+function canFire(pl) { return pl.y <= -8 && Math.hypot(pl.x, pl.y) >= 18; }
+function tryFire(p) {
+  const pl = pullVec(p);
+  if (S.reload > 0 || !canFire(pl)) return;
+  S.lanterns.push({ x: LX, y: LY, vx: pl.x * KICK, vy: pl.y * KICK, age: 0 });
+  S.reload = RELOAD;
+  blip(330, 0.1, "square", 0.03);
+}
+function endGame() {
+  S.over = true; S.shake = 14; S.dragging = false; S.pointer = null;
+  const s = Math.floor(S.t);
+  if (s > best) { best = s; try { localStorage.setItem(BEST_KEY, String(best)); } catch (e) {} }
+  blip(110, 0.6, "sawtooth", 0.07);
+}
+
+function updateFx(dt) {
+  S.shake = Math.max(0, S.shake - 40 * dt);
+  S.reload = Math.max(0, S.reload - dt);
+  for (const p of S.parts) { p.life -= dt; p.vy += 260 * dt; p.x += p.vx * dt; p.y += p.vy * dt; }
+  S.parts = S.parts.filter(p => p.life > 0);
+  for (const q of S.pops) { q.life -= dt; q.y -= 28 * dt; }
+  S.pops = S.pops.filter(q => q.life > 0);
+}
+
+function step(dt) {
+  updateFx(dt);
+  if (S.over) return;
+  S.t += dt;
+  if (S.t >= S.nextWave) { activate(2); S.nextWave += 20; pop(W / 2, 110, "More houses!", "#9be7ff"); }
+  if (S.t >= S.nextMoth) { if (S.moths.length < 5) addMoth(); S.nextMoth += 30; }
+
+  const rate = (1 + 0.12 * Math.floor(S.t / 20)) / 10;   // full dim ~10s, faster every 20s
+  let dark = 0;
+  for (const h of houses) {
+    if (!h.active) continue;
+    h.spawnT = Math.min(1, h.spawnT + dt / 0.3);
+    if (h.light > 0) {
+      h.light = Math.max(0, h.light - rate * dt);
+      if (h.light === 0) burst(h.x, h.base - h.h / 2, "#777", 10);
+    }
+    if (h.light === 0) dark++;
+  }
+  S.dark = dark;
+
+  for (const m of S.moths) { m.ph += m.w * dt; m.x = m.cx + m.A * Math.cos(m.ph); m.y = m.cy + m.B * Math.sin(2 * m.ph); }
+
+  for (let i = S.lanterns.length - 1; i >= 0; i--) {
+    const L = S.lanterns[i];
+    L.age += dt;
+    L.vy += GRAV * dt;
+    L.x += L.vx * dt; L.y += L.vy * dt;
+    let fate = null;
+    for (const m of S.moths) if (Math.hypot(L.x - m.x, L.y - m.y) < 20) { fate = "knock"; break; }
+    if (!fate) {
+      for (const h of houses) {
+        if (h.active && L.x > h.x - h.w / 2 - 4 && L.x < h.x + h.w / 2 + 4 && L.y > h.base - h.h - 18 && L.y < h.base + 4) {
+          fate = "hit"; relight(h); break;
+        }
+      }
+    }
+    if (!fate) {
+      if (L.y > H + 30) fate = "fizzle";
+      else if (L.y < -30 || L.x < -30 || L.x > W + 30 || L.age > 7) fate = L.y < H * 0.6 ? "star" : "fizzle";
+    }
+    if (!fate) continue;
+    if (fate === "knock") { burst(L.x, L.y, "#aaa", 12); pop(L.x, L.y - 10, "Knocked!", "#ff8a8a"); S.shake = Math.max(S.shake, 3); blip(180, 0.15, "sawtooth", 0.04); }
+    if (fate === "star") {
+      S.stars.push({ x: clamp(L.x, 0, W), y: clamp(L.y, 0, H * 0.5), ph: rnd(0, 6.3) });
+      if (S.stars.length > 150) S.stars.shift();
+    }
+    S.lanterns.splice(i, 1);
+  }
+
+  if (S.dark >= 5) endGame();
+}
+
+function dot(x, y, r, color) { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x, y, r, 0, 6.3); ctx.fill(); }
+
+function drawHouse(h) {
+  const sc = h.spawnT, w = h.w, hh = h.h;
+  ctx.save();
+  ctx.translate(h.x, h.base);
+  ctx.scale(1, 0.2 + 0.8 * sc);
+  ctx.fillStyle = "#2b2245"; ctx.fillRect(-w / 2, -hh, w, hh);
+  ctx.fillStyle = "#3d2f5e"; ctx.beginPath(); ctx.moveTo(-w / 2 - 5, -hh); ctx.lineTo(0, -hh - 16); ctx.lineTo(w / 2 + 5, -hh); ctx.fill();
+  ctx.fillStyle = "#120e22"; ctx.fillRect(-5, -hh * 0.7, 10, 12);
+  if (h.light > 0) {
+    ctx.globalAlpha = h.light;
+    ctx.shadowColor = "#ffb347"; ctx.shadowBlur = 14 * h.light;
+    ctx.fillStyle = "#ffd166"; ctx.fillRect(-5, -hh * 0.7, 10, 12);
+    ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+  }
+  ctx.fillStyle = "rgba(0,0,0,.5)"; ctx.fillRect(-w / 2, -hh - 26, w, 5);
+  ctx.fillStyle = h.light > 0.3 ? "#ffd166" : "#ff5d6c";
+  ctx.fillRect(-w / 2, -hh - 26, w * Math.max(0, h.light), 5);
+  ctx.restore();
+}
+
+function draw() {
+  ctx.save();
+  if (S.shake > 0) ctx.translate(rnd(-S.shake, S.shake), rnd(-S.shake, S.shake));
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#070719"); g.addColorStop(1, "#1d1836");
+  ctx.fillStyle = g; ctx.fillRect(-20, -20, W + 40, H + 40);
+  ctx.shadowColor = "#fff6cf"; ctx.shadowBlur = 30; dot(830, 90, 34, "#f4ecd0"); ctx.shadowBlur = 0;
+  for (const s of bgStars) { ctx.globalAlpha = 0.5 + 0.5 * Math.sin(S.t * 2 + s.ph); dot(s.x, s.y, 1.2, "#fff"); }
+  for (const s of S.stars) { ctx.globalAlpha = 0.6 + 0.4 * Math.sin(S.t * 3 + s.ph); dot(s.x, s.y, 2.2, "#fff6c8"); }
+  ctx.globalAlpha = 1;
+
+  const shades = ["#0f0b20", "#181230", "#241c44"];
+  for (let r = 2; r >= 0; r--) {
+    ctx.fillStyle = shades[r];
+    ctx.beginPath(); ctx.moveTo(0, H);
+    for (let x = 0; x <= W; x += 20) ctx.lineTo(x, hillY(x) - r * 34 + 4);
+    ctx.lineTo(W, H); ctx.closePath(); ctx.fill();
+    for (const h of houses) if (h.active && h.row === r) drawHouse(h);
+  }
+
+  for (const m of S.moths) {
+    const f = Math.sin(S.t * 22 + m.ph * 3) * 0.5 + 0.5;
+    ctx.fillStyle = "#2a2633";
+    ctx.beginPath(); ctx.ellipse(m.x, m.y, 3.5, 2.5, 0, 0, 6.3); ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(m.x, m.y); ctx.lineTo(m.x - 9, m.y - 2 - f * 8); ctx.lineTo(m.x - 2, m.y + 1);
+    ctx.moveTo(m.x, m.y); ctx.lineTo(m.x + 9, m.y - 2 - f * 8); ctx.lineTo(m.x + 2, m.y + 1);
+    ctx.fill();
+  }
+
+  for (const L of S.lanterns) { ctx.shadowColor = "#ffb347"; ctx.shadowBlur = 18; dot(L.x, L.y, 6, "#ffcc70"); }
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = "#6b4a2b";
+  ctx.beginPath(); ctx.moveTo(LX - 20, H); ctx.lineTo(LX, LY + 6); ctx.lineTo(LX + 20, H); ctx.fill();
+  dot(LX, LY, 8, S.reload > 0 ? "#8a6a3b" : "#ffcc70");
+
+  if (S.dragging && S.pointer) {
+    const pl = pullVec(S.pointer), ok = canFire(pl);
+    ctx.strokeStyle = "#ffd166"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(LX - 12, LY); ctx.lineTo(LX - pl.x, LY - pl.y); ctx.lineTo(LX + 12, LY); ctx.stroke();
+    if (ok) {
+      let x = LX, y = LY, vx = pl.x * KICK, vy = pl.y * KICK;
+      for (let i = 1; i <= 40 && y < H; i++) {
+        vy += GRAV * 0.05; x += vx * 0.05; y += vy * 0.05;
+        if (i % 3 === 0) dot(x, y, 2.5, S.reload > 0 ? "rgba(255,209,102,.25)" : "rgba(255,209,102,.8)");
+      }
+    }
+  }
+
+  for (const p of S.parts) { ctx.globalAlpha = clamp(p.life / p.max, 0, 1); ctx.fillStyle = p.color; ctx.fillRect(p.x - 2, p.y - 2, 4, 4); }
+  ctx.globalAlpha = 1;
+  ctx.font = "bold 14px monospace"; ctx.textAlign = "center";
+  for (const q of S.pops) { ctx.globalAlpha = clamp(q.life / 0.9, 0, 1); ctx.fillStyle = q.color; ctx.fillText(q.text, q.x, q.y); }
+  ctx.globalAlpha = 1;
+
+  ctx.textAlign = "left"; ctx.font = "bold 18px monospace"; ctx.fillStyle = "#fff";
+  ctx.fillText("Survived " + Math.floor(S.t) + "s", 16, 28);
+  ctx.textAlign = "right"; ctx.fillStyle = S.dark >= 4 ? "#ff5d6c" : "#ffd9a0";
+  ctx.fillText("Dark " + S.dark + "/5   Best " + Math.max(best, Math.floor(S.t)) + "s", W - 16, 28);
+  ctx.textAlign = "center"; ctx.font = "14px monospace"; ctx.fillStyle = "rgba(255,255,255,.6)";
+  ctx.fillText("Drag back from the launcher and release to fling a lantern at the dark houses", W / 2, 54);
+
+  if (S.over) {
+    ctx.fillStyle = "rgba(0,0,0,.6)"; ctx.fillRect(-20, -20, W + 40, H + 40);
+    ctx.fillStyle = "#ffd166"; ctx.font = "bold 40px monospace";
+    ctx.fillText("THE VILLAGE WENT DARK", W / 2, H / 2 - 30);
+    ctx.fillStyle = "#fff"; ctx.font = "22px monospace";
+    ctx.fillText("Score " + Math.floor(S.t) + "s   Best " + best + "s", W / 2, H / 2 + 10);
+    ctx.fillStyle = "rgba(255,255,255,.7)"; ctx.font = "16px monospace";
+    ctx.fillText("Click or press R to play again", W / 2, H / 2 + 50);
+  }
+  ctx.restore();
+}
+
+function toGame(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+cv.addEventListener("pointerdown", e => {
+  getAudio();
+  if (S.over) { newGame(); return; }
+  try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+  S.dragging = true; S.pointer = toGame(e);
+});
+cv.addEventListener("pointermove", e => { if (S.dragging) S.pointer = toGame(e); });
+cv.addEventListener("pointerup", e => {
+  if (!S.dragging) return;
+  S.dragging = false; S.pointer = null;
+  if (!S.over) tryFire(toGame(e));
+});
+cv.addEventListener("pointercancel", () => { S.dragging = false; S.pointer = null; });
+window.addEventListener("keydown", e => {
+  if ((e.key === "r" || e.key === "R") && S.over) newGame();
+});
+
+newGame();
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  let dt = (now - last) / 1000;
+  last = now;
+  if (!(dt > 0)) dt = 0;
+  dt = Math.min(dt, 0.05);
+  try { step(dt); draw(); } catch (err) { console.error(err); }
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

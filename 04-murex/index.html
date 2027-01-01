@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Murex</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0d1b2a; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  canvas { width: min(96vw, 144vh); height: auto; background: #d8c08a; border: 2px solid #1b3a52; border-radius: 6px; }
+</style>
+</head>
+<body>
+<canvas id="c" width="900" height="600"></canvas>
+<script>
+(() => {
+'use strict';
+const W = 900, H = 600, TAU = Math.PI * 2;
+const SNAIL_SPEED = 60, CRAB_SPEED = 40, FOLLOW_SPEED = 50;
+const CONE_HALF = Math.PI / 6, CONE_RANGE = 160, NOISE_RANGE = 200;
+const TRAIL_LIFE = 4, DRILL_TIME = 2, DETECT_TIME = 1, SPAWN = { x: 120, y: 300 };
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+const rnd = (a, b) => a + Math.random() * (b - a);
+const dist = (x1, y1, x2, y2) => Math.hypot(x2 - x1, y2 - y1);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const wrap = a => { a %= TAU; if (a > Math.PI) a -= TAU; if (a < -Math.PI) a += TAU; return a; };
+const angDiff = (a, b) => Math.abs(wrap(a - b));
+const turnToward = (cur, target, step) => cur + clamp(wrap(target - cur), -step, step);
+const randPoint = m => ({ x: rnd(m, W - m), y: rnd(m, H - m) });
+
+let level = 1, mode = 'play', banner = null, seaweed = [], clams = [], crabs = [];
+let trail = [], trailId = 0, meter = 0, left = 0;
+const snail = { x: SPAWN.x, y: SPAWN.y, heading: 0, drill: 0, target: null, drilling: false };
+
+function generate(n) {
+  const nCrabs = Math.min(4, 1 + Math.ceil(n / 2));
+  const nClams = clamp(4 + n, 5, 8);
+  const sw = [], cl = [], cr = [];
+  for (let i = 0; i < 4; i++) { const p = randPoint(50); sw.push({ x: p.x, y: p.y, r: rnd(35, 55) }); }
+  for (let t = 0; cl.length < nClams && t < 1000; t++) {
+    const p = randPoint(40);
+    if (dist(p.x, p.y, SPAWN.x, SPAWN.y) < 120 || cl.some(c => dist(c.x, c.y, p.x, p.y) < 90)) continue;
+    cl.push({ x: p.x, y: p.y, eaten: false });
+  }
+  for (let t = 0; cr.length < nCrabs && t < 1000; t++) {
+    const s = randPoint(60);
+    if (dist(s.x, s.y, SPAWN.x, SPAWN.y) < 240 || cr.some(c => dist(c.x, c.y, s.x, s.y) < 150)) continue;
+    const wps = [s, randPoint(60), randPoint(60), randPoint(60)];
+    if (Math.random() < 0.5) wps.push(randPoint(60));
+    cr.push({ x: s.x, y: s.y, wps, wi: 1, face: Math.atan2(wps[1].y - s.y, wps[1].x - s.x), mang: 0, state: 'patrol', fid: 0, seen: false });
+  }
+  return { sw, cl, cr };
+}
+
+// A level is only accepted if the snail spawns well outside every cone and clams are usable.
+function validLevel(lv) {
+  return lv.cl.length >= 5 && lv.cr.length >= 1 &&
+    lv.cr.every(c => dist(c.x, c.y, SPAWN.x, SPAWN.y) > CONE_RANGE + 40) &&
+    lv.cl.every(c => dist(c.x, c.y, SPAWN.x, SPAWN.y) > 60);
+}
+
+function startLevel(n) {
+  let lv, tries = 0;
+  do { lv = generate(n); } while (!validLevel(lv) && ++tries < 50);
+  level = n;
+  ({ sw: seaweed, cl: clams, cr: crabs } = lv);
+  trail = []; meter = 0; left = clams.length;
+  Object.assign(snail, { x: SPAWN.x, y: SPAWN.y, heading: 0, drill: 0, target: null, drilling: false });
+}
+
+function showBanner(text, t, next) { mode = 'banner'; banner = { text, t, next }; }
+
+const inSeaweed = (x, y) => seaweed.some(s => dist(x, y, s.x, s.y) < s.r);
+
+function seesSnail(c) {
+  if (inSeaweed(snail.x, snail.y)) return false;
+  const d = dist(c.x, c.y, snail.x, snail.y);
+  return d <= CONE_RANGE && angDiff(Math.atan2(snail.y - c.y, snail.x - c.x), c.face) <= CONE_HALF;
+}
+
+function stepTo(c, t, speed, dt) {
+  c.mang = Math.atan2(t.y - c.y, t.x - c.x);
+  const step = Math.min(dist(c.x, c.y, t.x, t.y), speed * dt);
+  c.x += Math.cos(c.mang) * step;
+  c.y += Math.sin(c.mang) * step;
+}
+
+function nearestWp(c) {
+  let best = 0;
+  c.wps.forEach((w, i) => { if (dist(c.x, c.y, w.x, w.y) < dist(c.x, c.y, c.wps[best].x, c.wps[best].y)) best = i; });
+  return best;
+}
+
+function update(dt) {
+  if (mode === 'banner') {
+    banner.t -= dt;
+    if (banner.t <= 0) { mode = 'play'; banner.next(); }
+    return;
+  }
+
+  // Snail movement and slime trail
+  const mx = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+  const my = (keys.KeyS || keys.ArrowDown ? 1 : 0) - (keys.KeyW || keys.ArrowUp ? 1 : 0);
+  const moving = mx !== 0 || my !== 0;
+  if (moving) {
+    const L = Math.hypot(mx, my);
+    snail.x = clamp(snail.x + mx / L * SNAIL_SPEED * dt, 14, W - 14);
+    snail.y = clamp(snail.y + my / L * SNAIL_SPEED * dt, 14, H - 14);
+    snail.heading = Math.atan2(my, mx);
+    const last = trail[trail.length - 1];
+    if (!last || dist(last.x, last.y, snail.x, snail.y) >= 6) trail.push({ x: snail.x, y: snail.y, age: 0, id: ++trailId });
+  }
+  for (const p of trail) p.age += dt;
+  while (trail.length && trail[0].age > TRAIL_LIFE) trail.shift();
+
+  // Drilling: hold SPACE on a clam for DRILL_TIME; moving or releasing cancels
+  const target = !moving && keys.Space ? clams.find(c => !c.eaten && dist(c.x, c.y, snail.x, snail.y) < 22) : null;
+  snail.target = target || null;
+  snail.drilling = !!target;
+  if (target) {
+    snail.drill += dt;
+    if (snail.drill >= DRILL_TIME) {
+      target.eaten = true; left--;
+      snail.drill = 0; snail.target = null; snail.drilling = false;
+    }
+  } else {
+    snail.drill = 0;
+  }
+  if (left === 0) { showBanner(`Level ${level} cleared!`, 2, () => startLevel(level + 1)); return; }
+
+  // Crabs: patrol, follow fresh trail, turn toward noise, detect
+  let spotted = false;
+  for (const c of crabs) {
+    if (c.state !== 'follow') {
+      const p = trail.find(p => dist(p.x, p.y, c.x, c.y) < 18);
+      if (p) { c.state = 'follow'; c.fid = p.id; }
+    }
+    if (c.state === 'follow') {
+      let i = trail.findIndex(p => p.id === c.fid);
+      if (i >= 0 && dist(trail[i].x, trail[i].y, c.x, c.y) < 5) i++;
+      if (i >= 0 && i < trail.length) { c.fid = trail[i].id; stepTo(c, trail[i], FOLLOW_SPEED, dt); }
+      else { c.state = 'patrol'; c.wi = nearestWp(c); }
+    }
+    if (c.state === 'patrol') {
+      if (dist(c.x, c.y, c.wps[c.wi].x, c.wps[c.wi].y) < 3) c.wi = (c.wi + 1) % c.wps.length;
+      stepTo(c, c.wps[c.wi], CRAB_SPEED, dt);
+    }
+    const sd = dist(c.x, c.y, snail.x, snail.y);
+    if (snail.drilling && sd <= NOISE_RANGE && c.state !== 'follow') {
+      c.face = turnToward(c.face, Math.atan2(snail.y - c.y, snail.x - c.x), 0.8 * dt);
+    } else {
+      c.face = turnToward(c.face, c.mang, 3 * dt);
+    }
+    c.seen = seesSnail(c);
+    if (c.seen) spotted = true;
+  }
+
+  meter = spotted ? meter + dt / DETECT_TIME : Math.max(0, meter - dt * 0.5);
+  if (meter >= 1) showBanner('Caught! Retrying level ' + level, 1.5, () => startLevel(level));
+}
+
+function drawCrab(c) {
+  ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.face);
+  ctx.fillStyle = '#d2462b';
+  ctx.beginPath(); ctx.ellipse(0, 0, 11, 8, 0, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(9, -7, 4, 0, TAU); ctx.arc(9, 7, 4, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(4, -3, 1.8, 0, TAU); ctx.arc(4, 3, 1.8, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+
+function draw() {
+  const g = ctx.createRadialGradient(W / 2, H / 2, 100, W / 2, H / 2, 600);
+  g.addColorStop(0, '#e6d29c'); g.addColorStop(1, '#b89660');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+  for (const s of seaweed) {
+    ctx.fillStyle = 'rgba(46,125,50,0.5)';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, TAU); ctx.fill();
+    ctx.fillStyle = 'rgba(120,200,110,0.35)';
+    ctx.beginPath(); ctx.arc(s.x - s.r * 0.3, s.y - s.r * 0.2, s.r * 0.5, 0, TAU); ctx.fill();
+  }
+
+  ctx.lineWidth = 5; ctx.lineCap = 'round';
+  for (let i = 1; i < trail.length; i++) {
+    const p = trail[i], q = trail[i - 1];
+    ctx.strokeStyle = `rgba(255,252,220,${0.7 * (1 - p.age / TRAIL_LIFE)})`;
+    ctx.beginPath(); ctx.moveTo(q.x, q.y); ctx.lineTo(p.x, p.y); ctx.stroke();
+  }
+
+  for (const c of clams) {
+    if (c.eaten) continue;
+    ctx.fillStyle = '#c9a27e';
+    ctx.beginPath(); ctx.ellipse(c.x, c.y, 12, 9, 0, 0, TAU); ctx.fill();
+    ctx.strokeStyle = '#7d5a3e'; ctx.lineWidth = 1.5; ctx.beginPath();
+    for (let i = -2; i <= 2; i++) { ctx.moveTo(c.x + i * 3, c.y - 6); ctx.lineTo(c.x + i * 2.5, c.y + 6); }
+    ctx.stroke();
+    if (snail.target === c) {
+      ctx.strokeStyle = '#ff5fd2'; ctx.lineWidth = 4; ctx.beginPath();
+      ctx.arc(c.x, c.y, 20, -Math.PI / 2, -Math.PI / 2 + TAU * snail.drill / DRILL_TIME); ctx.stroke();
+    }
+  }
+
+  for (const c of crabs) {
+    ctx.beginPath(); ctx.moveTo(c.x, c.y);
+    ctx.arc(c.x, c.y, CONE_RANGE, c.face - CONE_HALF, c.face + CONE_HALF); ctx.closePath();
+    ctx.fillStyle = c.seen ? 'rgba(255,40,40,0.3)' : 'rgba(255,235,100,0.17)';
+    ctx.fill();
+  }
+  for (const c of crabs) drawCrab(c);
+
+  if (snail.drilling) {
+    ctx.setLineDash([6, 6]); ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(snail.x, snail.y, NOISE_RANGE, 0, TAU); ctx.stroke(); ctx.setLineDash([]);
+  }
+
+  ctx.save(); ctx.translate(snail.x, snail.y); ctx.rotate(snail.heading);
+  ctx.globalAlpha = inSeaweed(snail.x, snail.y) ? 0.6 : 1;
+  ctx.fillStyle = '#f3e3b5';
+  ctx.beginPath(); ctx.ellipse(-4, 6, 16, 6, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#7a3e6b';
+  ctx.beginPath(); ctx.arc(-3, -2, 11, 0, TAU); ctx.fill();
+  ctx.strokeStyle = '#e7b6d6'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(-3, -2, 6, 0, TAU * 0.75); ctx.stroke();
+  ctx.restore();
+
+  ctx.fillStyle = '#1b1b1b'; ctx.textBaseline = 'alphabetic';
+  ctx.font = 'bold 20px sans-serif';
+  ctx.textAlign = 'left'; ctx.fillText(`Level ${level}`, 16, 28);
+  ctx.textAlign = 'right'; ctx.fillText(`Clams left: ${left}`, W - 16, 28);
+  ctx.font = '14px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('WASD/arrows move  |  hold SPACE on a clam to drill', W / 2, 26);
+
+  ctx.textAlign = 'left'; ctx.font = '12px sans-serif'; ctx.fillText('DETECTED', 16, H - 30);
+  ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(16, H - 24, 160, 12);
+  ctx.fillStyle = '#e02424'; ctx.fillRect(16, H - 24, 160 * clamp(meter, 0, 1), 12);
+
+  if (mode === 'banner') {
+    ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 42px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(banner.text, W / 2, H / 2);
+  }
+}
+
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame); // scheduled first so an error in a frame cannot stop the loop
+  const dt = clamp((now - last) / 1000, 0, 0.05) || 0;
+  last = now;
+  try { update(dt); draw(); } catch (e) { console.error(e); }
+}
+
+startLevel(1);
+showBanner('Level 1', 1.5, () => {});
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

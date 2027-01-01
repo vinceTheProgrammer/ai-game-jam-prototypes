@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hurdle Hurl</title>
+<style>
+html,body{margin:0;height:100%;background:#161a23;display:flex;align-items:center;justify-content:center;overflow:hidden}
+canvas{max-width:100vw;max-height:100vh;width:auto;height:auto;aspect-ratio:800/460;touch-action:none;cursor:grab;user-select:none;border-radius:8px;box-shadow:0 10px 40px #0008}
+canvas:active{cursor:grabbing}
+</style>
+</head>
+<body>
+<canvas id="c" width="800" height="460"></canvas>
+<script>
+(() => {
+'use strict';
+const W = 800, H = 460, RX = 180, LANE_TOP = 90, LANE_H = 80, BAR_X = 110, BAR_W = 670;
+const LANE_Y = [130, 210, 290, 370];
+const RACE_DIST = 7600, RACE_TIME = 30, G = 1400, PLAYER_V = 250;
+const TRIP_STUN = 1, JUMP_T = 0.55, JUMP_RANGE = 90, HIT_R = 12, GRAB_R = 26;
+const PLACE_PTS = [200, 100, 50, 0];
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const rnd = (a, b) => a + Math.random() * (b - a);
+const ordinal = n => ['1st', '2nd', '3rd', '4th'][n - 1];
+let best = 0;
+try { best = Number(localStorage.getItem('hurdleHurlBest')) || 0; } catch (e) {}
+
+let state, race, score, timeLeft, spawnT, banner, bannerText, bannerCol, shake, overPlace;
+let items, runners, particles, popups, held, samples, actx = null;
+
+function blip(f, d, type, v) {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = type; o.frequency.value = f; g.gain.value = v;
+    o.connect(g); g.connect(actx.destination);
+    g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + d);
+    o.start(); o.stop(actx.currentTime + d);
+  } catch (e) {}
+}
+function burst(x, y, col, n = 14) {
+  for (let i = 0; i < n; i++) particles.push({ x, y, vx: rnd(-200, 200), vy: rnd(-260, -60), life: rnd(0.4, 0.8), col });
+}
+function popup(x, y, text, col) { popups.push({ x, y, text, col, life: 1 }); }
+function addScore(n) { score += n; }
+function place() { let n = 1; for (const r of runners) if (!r.you && r.d > runners[0].d) n++; return n; }
+
+function resetGame() {
+  state = 'run'; race = 1; score = 0; particles = []; popups = []; held = null; samples = []; overPlace = 0; shake = 0;
+  startRace('GO!');
+  spawnT = 1.2; // first hazard arrives well after the start
+}
+
+function startRace(msg) {
+  items = []; held = null; samples = []; timeLeft = RACE_TIME;
+  const rv = 232 + 12 * (race - 1);
+  const mk = (lane, v, col) => ({ lane, v, col, d: 0, stun: 0, jump: 0, you: false });
+  runners = [mk(1, PLAYER_V, '#ffd23f'), mk(0, rv + rnd(-8, 8), '#6ecbff'), mk(2, rv + rnd(-8, 8), '#ff9f6e'), mk(3, rv + rnd(-8, 8), '#b388ff')];
+  runners[0].you = true;
+  spawnT = Math.max(0.55, 1.0 - 0.06 * (race - 1));
+  banner = 1.6; bannerText = msg; bannerCol = '#ffd23f';
+}
+
+function spawn() {
+  const lane = (Math.random() * 4) | 0, wx = runners[0].d + 720 + rnd(0, 60);
+  const hurdle = Math.random() < 0.4;
+  if (hurdle && items.some(it => it.kind === 'hurdle' && it.lane === lane && Math.abs(it.wx - wx) < 260)) return;
+  items.push({ kind: hurdle ? 'hurdle' : (Math.random() < 0.5 ? 'shoe' : 'bottle'), wx, lane, y: LANE_Y[lane],
+    state: 'ground', vx: 0, vy: 0, thrown: false, done: false, dead: false });
+}
+
+function trip(r, it) {
+  r.stun = TRIP_STUN; r.jump = 0;
+  const sx = RX + r.d - runners[0].d, sy = LANE_Y[r.lane];
+  burst(sx, sy - 20, '#ff6b6b', 18);
+  blip(160, 0.25, 'sawtooth', 0.08);
+  if (r.you) { shake = 10; popup(sx, sy - 60, 'TRIPPED! -1s', '#ff6b6b'); }
+  else if (it.thrown) { addScore(25); popup(sx, sy - 60, 'RIVAL DOWN +25', '#7CFC8A'); }
+}
+
+function release() {
+  if (!held) return;
+  const it = held; held = null;
+  const now = performance.now(), s = samples.filter(q => now - q.t < 120);
+  let vx = 0, vy = 0;
+  if (s.length >= 2) {
+    const a = s[0], b = s[s.length - 1], dt = Math.max(0.016, (b.t - a.t) / 1000);
+    vx = Math.max(-1500, Math.min(1500, (b.x - a.x) / dt));
+    vy = Math.max(-1200, Math.min(1200, (b.y - a.y) / dt));
+  }
+  it.state = 'air'; it.vx = vx + PLAYER_V; it.vy = vy; it.y = it.hy; it.thrown = true;
+  samples = [];
+  blip(300, 0.08, 'triangle', 0.04);
+}
+
+function finishRace() {
+  release();
+  const p = place(), pts = PLACE_PTS[p - 1];
+  addScore(pts);
+  if (p === 1) {
+    race++;
+    startRace(`${ordinal(p)}! +${pts}  RACE ${race}: RIVALS FASTER`);
+  } else {
+    state = 'over'; overPlace = p;
+    if (score > best) { best = score; try { localStorage.setItem('hurdleHurlBest', String(best)); } catch (e) {} }
+  }
+}
+
+function step(dt) {
+  if (banner > 0) banner -= dt;
+  if (shake > 0) shake = Math.max(0, shake - dt * 30);
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 600 * dt; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+  for (const p of popups) { p.y -= 40 * dt; p.life -= dt; }
+  popups = popups.filter(p => p.life > 0);
+  if (state !== 'run') return;
+
+  timeLeft -= dt;
+  spawnT -= dt;
+  if (spawnT <= 0) { spawn(); spawnT = Math.max(0.55, 1.0 - 0.06 * (race - 1)) * rnd(0.7, 1.3); }
+  const dp = runners[0].d;
+  if (held) { held.wx = dp + held.hx - RX; held.y = held.hy; }
+
+  // movement and auto-jump (hurdles only; junk is never jumped)
+  for (const r of runners) {
+    if (r.stun > 0) r.stun -= dt; else r.d += r.v * dt;
+    if (r.jump > 0) r.jump -= dt;
+    else if (r.stun <= 0 && items.some(it => it.kind === 'hurdle' && it.state === 'ground' && !it.done && it.lane === r.lane &&
+      it.wx - r.d >= 0 && it.wx - r.d < JUMP_RANGE)) r.jump = JUMP_T;
+  }
+
+  // contact: airborne clears hurdles, grounded contact trips
+  for (const r of runners) {
+    for (const it of items) {
+      if (it.dead || it.done || it.state !== 'ground' || it.lane !== r.lane) continue;
+      if (Math.abs(it.wx - r.d) > HIT_R) continue;
+      if (r.jump > 0) {
+        if (it.kind === 'hurdle') {
+          it.done = true;
+          if (r.you) {
+            addScore(10);
+            popup(RX, LANE_Y[r.lane] - 60, 'HURDLE +10', '#ffd23f');
+            burst(RX, LANE_Y[r.lane] - 20, '#ffd23f', 12);
+            blip(880, 0.06, 'triangle', 0.05);
+          }
+        }
+        continue;
+      }
+      if (r.stun > 0) continue;
+      it.dead = true;
+      trip(r, it);
+    }
+  }
+
+  // thrown items arc, then land on the first lane centre they fall through
+  for (const it of items) {
+    if (it.state !== 'air') continue;
+    const py = it.y;
+    it.wx += it.vx * dt; it.vy += G * dt; it.y += it.vy * dt; it.vx *= 1 - 0.5 * dt;
+    if (it.y < LANE_TOP - 20) { it.y = LANE_TOP - 20; it.vy = Math.max(it.vy, 0); }
+    if (it.vy > 0) {
+      let k = 3;
+      for (let j = 0; j < 4; j++) if (LANE_Y[j] >= py) { k = j; break; }
+      if (it.y >= LANE_Y[k]) {
+        it.state = 'ground'; it.lane = k; it.y = LANE_Y[k]; it.vx = 0; it.vy = 0;
+        burst(it.wx - dp + RX, it.y, '#d9c7a0', 6);
+      }
+    }
+  }
+
+  const minD = Math.min(...runners.map(r => r.d));
+  items = items.filter(it => !it.dead && (it.state === 'held' || (it.wx > minD - 300 && it.wx < dp + 1500)));
+
+  const top = Math.max(...runners.map(r => r.d));
+  if (timeLeft <= 0 || top >= RACE_DIST) finishRace();
+}
+
+function drawItem(it, sx, sy) {
+  if (it.kind === 'hurdle') {
+    ctx.fillStyle = '#eee'; ctx.fillRect(sx - 2, sy - 14, 3, 26); ctx.fillRect(sx + 21, sy - 14, 3, 26);
+    ctx.fillStyle = '#ff4d4d'; ctx.fillRect(sx - 4, sy - 14, 32, 5);
+    ctx.fillStyle = '#fff'; ctx.fillRect(sx - 4, sy - 12, 32, 1);
+  } else if (it.kind === 'shoe') {
+    ctx.fillStyle = '#5b3a24'; ctx.beginPath(); ctx.ellipse(sx, sy + 6, 10, 5, 0, 0, 2 * Math.PI); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.fillRect(sx - 6, sy + 5, 12, 2);
+  } else {
+    ctx.fillStyle = '#44d1a0'; ctx.fillRect(sx - 4, sy - 10, 8, 20);
+    ctx.fillStyle = '#ddd'; ctx.fillRect(sx - 2, sy - 13, 4, 4);
+  }
+}
+
+function drawRunner(r, sx, dp) {
+  const jh = r.jump > 0 ? Math.sin(Math.PI * (1 - r.jump / JUMP_T)) * 46 : 0;
+  const gy = LANE_Y[r.lane] + 12 - jh;
+  const ph = r.stun > 0 ? 0 : r.d * 0.07;
+  const fl = Math.sin(ph) * 11;
+  ctx.strokeStyle = r.col; ctx.lineWidth = 4; ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(sx, gy - 22); ctx.lineTo(sx + fl, gy);
+  ctx.moveTo(sx, gy - 22); ctx.lineTo(sx - fl, gy);
+  ctx.moveTo(sx, gy - 22); ctx.lineTo(sx, gy - 40);
+  ctx.stroke();
+  const flash = r.stun > 0 && Math.floor(performance.now() / 100) % 2;
+  ctx.fillStyle = flash ? '#ff6b6b' : '#f4c7a1';
+  ctx.beginPath(); ctx.arc(sx, gy - 48, 7, 0, 2 * Math.PI); ctx.fill();
+  if (r.you) { ctx.fillStyle = r.col; ctx.font = 'bold 11px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.fillText('YOU', sx, gy - 62); }
+}
+
+function draw() {
+  const dp = runners[0].d;
+  ctx.save();
+  if (shake > 0) ctx.translate(rnd(-shake, shake), rnd(-shake, shake));
+  ctx.fillStyle = '#161a23'; ctx.fillRect(-20, -20, W + 40, H + 40);
+  ctx.fillStyle = '#2a3142'; ctx.fillRect(0, 0, W, LANE_TOP);
+  ctx.fillStyle = '#b8603f'; ctx.fillRect(0, LANE_TOP, W, LANE_H * 4);
+  ctx.fillStyle = 'rgba(255,210,63,0.16)'; ctx.fillRect(0, LANE_TOP + LANE_H, W, LANE_H);
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.lineWidth = 2; ctx.setLineDash([12, 10]);
+  for (let i = 1; i < 4; i++) { ctx.beginPath(); ctx.moveTo(0, LANE_TOP + LANE_H * i); ctx.lineTo(W, LANE_TOP + LANE_H * i); ctx.stroke(); }
+  ctx.setLineDash([]);
+  const fx = RX + RACE_DIST - dp;
+  if (fx < W + 10) { ctx.fillStyle = '#fff'; ctx.fillRect(fx, LANE_TOP, 6, LANE_H * 4); }
+
+  for (const it of items) {
+    if (it.state !== 'ground') continue;
+    const sx = it.wx - dp + RX;
+    if (sx < -40 || sx > W + 40) continue;
+    drawItem(it, sx, LANE_Y[it.lane]);
+  }
+  for (let i = runners.length - 1; i >= 0; i--) {
+    const r = runners[i], sx = RX + r.d - dp;
+    if (sx < -60 || sx > W + 60) continue;
+    drawRunner(r, sx, dp);
+  }
+  for (const it of items) if (it.state !== 'ground') drawItem(it, it.wx - dp + RX, it.y);
+
+  for (const p of particles) { ctx.globalAlpha = Math.max(0, Math.min(1, p.life * 2)); ctx.fillStyle = p.col; ctx.fillRect(p.x - 2, p.y - 2, 4, 4); }
+  ctx.globalAlpha = 1;
+  for (const p of popups) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, p.life * 2));
+    ctx.fillStyle = p.col; ctx.font = 'bold 16px system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(p.text, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+
+  // HUD: score, race/time, best, live place, progress bar with runner markers
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 18px system-ui, sans-serif';
+  ctx.textAlign = 'left'; ctx.fillText('SCORE ' + score, 20, 30);
+  ctx.textAlign = 'center'; ctx.fillText(`RACE ${race}  ·  ${Math.max(0, timeLeft).toFixed(1)}s`, W / 2, 30);
+  ctx.textAlign = 'right'; ctx.fillText('BEST ' + Math.max(best, score), W - 20, 30);
+  ctx.textAlign = 'left'; ctx.fillStyle = '#ffd23f'; ctx.fillText(ordinal(place()), 20, 62);
+  ctx.fillStyle = '#3a4256'; ctx.fillRect(BAR_X, 52, BAR_W, 6);
+  for (const r of runners) {
+    const f = Math.min(1, Math.max(0, r.d / RACE_DIST));
+    ctx.fillStyle = r.col; ctx.beginPath(); ctx.arc(BAR_X + f * BAR_W, 55, r.you ? 7 : 5, 0, 2 * Math.PI); ctx.fill();
+  }
+
+  if (state === 'run' && banner > 0) {
+    ctx.globalAlpha = Math.min(1, banner * 2);
+    ctx.fillStyle = bannerCol; ctx.font = 'bold 40px system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(bannerText, W / 2, 200);
+    ctx.globalAlpha = 1;
+  }
+  ctx.textAlign = 'center'; ctx.fillStyle = '#cfd6e4'; ctx.font = '14px system-ui, sans-serif';
+  ctx.fillText('Grab and throw junk into rival lanes. Your runner clears hurdles on its own.', W / 2, H - 12);
+
+  if (state === 'over') {
+    ctx.fillStyle = 'rgba(10,12,18,0.72)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center'; ctx.fillStyle = '#fff'; ctx.font = 'bold 48px system-ui, sans-serif';
+    ctx.fillText('GAME OVER', W / 2, 200);
+    ctx.font = '22px system-ui, sans-serif';
+    ctx.fillText(`Finished ${ordinal(overPlace)}  ·  Score ${score}  ·  Best ${best}`, W / 2, 245);
+    ctx.fillStyle = '#ffd23f'; ctx.fillText('Press R or click to restart', W / 2, 290);
+  }
+  ctx.restore();
+}
+
+// input: grab the nearest ground item, throw it on release
+function pt(e) { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height }; }
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  if (state === 'over') { resetGame(); return; }
+  release();
+  const p = pt(e), dp = runners[0].d;
+  let pick = null, bd = GRAB_R;
+  for (const it of items) {
+    if (it.state !== 'ground' || it.done) continue;
+    const d = Math.hypot(it.wx - dp + RX - p.x, LANE_Y[it.lane] - p.y);
+    if (d < bd) { bd = d; pick = it; }
+  }
+  if (!pick) return;
+  try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+  pick.state = 'held'; pick.lane = -1; pick.hx = p.x; pick.hy = p.y; held = pick;
+  samples = [{ x: p.x, y: p.y, t: performance.now() }];
+  blip(520, 0.05, 'triangle', 0.04);
+});
+cv.addEventListener('pointermove', e => {
+  if (!held) return;
+  const p = pt(e);
+  held.hx = p.x; held.hy = p.y;
+  samples.push({ x: p.x, y: p.y, t: performance.now() });
+  if (samples.length > 10) samples.shift();
+});
+cv.addEventListener('pointerup', release);
+cv.addEventListener('pointercancel', release);
+window.addEventListener('keydown', e => { if ((e.key === 'r' || e.key === 'R') && state === 'over') resetGame(); });
+
+// loop: rAF is scheduled first and dt is clamped, so the loop keeps running even after a tab switch or a thrown error
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  let dt = (now - last) / 1000; last = now;
+  if (!(dt > 0)) dt = 0; else if (dt > 0.05) dt = 0.05;
+  try { step(dt); draw(); } catch (err) { console.error(err); }
+}
+resetGame();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

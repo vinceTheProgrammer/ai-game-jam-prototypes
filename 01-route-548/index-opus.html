@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Route 548</title>
+<style>
+body{margin:0;background:#0b0705;color:#e8dcc8;font:14px monospace;display:flex;flex-direction:column;align-items:center}
+h1{margin:8px 0 2px;font-size:20px;color:#f0a860}
+#how{margin:2px 0 6px;text-align:center;line-height:1.5;color:#bba88c}
+button{background:#5a3b22;color:#f4e6cf;border:1px solid #a0703f;padding:4px 14px;font:14px monospace;cursor:pointer;margin-bottom:6px}
+canvas{display:block}
+</style></head><body>
+<h1>ROUTE 548 — Jupiter wind-band roads</h1>
+<div id="how">Click an empty cell to place the selected tile (1-3 pick, R / right-click rotate). Then every band shifts by its wind.<br>
+Link two same-color stations with road to deliver (+10 per road tile). Dashed ghost = where your tile lands after wind.<br>
+The red spot destroys roads under it after wind. 30 turns — go for a high score.</div>
+<button id="rs">Restart</button>
+<canvas id="c" width="672" height="640"></canvas>
+<script>
+const cv=document.getElementById('c'),x=cv.getContext('2d');
+const C=9,R=7,CS=64,OX=48,OY=40,GW=C*CS,GH=R*CS,HY=OY+GH+40,TURNS=30,ANIM=150;
+const COLS={red:'#e5484d',blue:'#3e8ef7',green:'#46c46a',yellow:'#f2c94c'},CN=Object.keys(COLS);
+const BANDS=['#3a2618','#4e321c','#2e2119','#553820','#3f2a1c','#4a2e17','#33241a'];
+const TILES=[5,3,7,15]; // straight, curve, T, cross
+const DX=[0,1,0,-1],DY=[-1,0,1,0]; // bit d: N=1 E=2 S=4 W=8
+const rot=m=>((m<<1)|(m>>3))&15, opp=d=>(d+2)%4, rnd=n=>Math.random()*n|0, wrap=c=>((c%C)+C)%C;
+let g,wind,hand,sel,turn,score,storm,anim,hover=null,over,flashes,best=0;try{best=+localStorage.getItem('route548best')||0}catch(e){}
+
+function newTile(){let m=TILES[rnd(4)];for(let i=rnd(4);i--;)m=rot(m);return{m}}
+function empties(){const e=[];for(let r=0;r<R;r++)for(let c=0;c<C;c++)if(!g[r][c])e.push([c,r]);return e}
+function spawnPair(){const s=CN[rnd(4)];for(let k=0;k<2;k++){const e=empties();if(!e.length)return;const[c,r]=e[rnd(e.length)];g[r][c]={s}}}
+function init(){
+  g=[...Array(R)].map(()=>Array(C).fill(null));
+  do wind=[...Array(R)].map(()=>rnd(5)-2);while(wind.filter(w=>w).length<4);
+  hand=[newTile(),newTile(),newTile()];sel=0;turn=0;score=0;over=false;anim=null;flashes=[];
+  storm={r:rnd(R-1),c:rnd(C)};
+  for(let i=0;i<3;i++)spawnPair();
+}
+const mask=cell=>cell.s?15:cell.m;
+
+// BFS over connected road edges from each station to a same-color station (stations connect on all sides, not passable)
+function findDelivery(){
+  const key=(c,r)=>r*C+c;
+  for(let r=0;r<R;r++)for(let c=0;c<C;c++){
+    const a=g[r][c];if(!a||!a.s)continue;
+    const start=key(c,r),prev=new Map([[start,-1]]),q=[[c,r]];
+    while(q.length){
+      const[qc,qr]=q.shift(),cur=g[qr][qc],ck=key(qc,qr);
+      for(let d=0;d<4;d++){
+        if(!(mask(cur)>>d&1))continue;
+        const nr=qr+DY[d];if(nr<0||nr>=R)continue;
+        const nc=wrap(qc+DX[d]),nb=g[nr][nc],k=key(nc,nr);
+        if(!nb||!(mask(nb)>>opp(d)&1)||prev.has(k))continue;
+        if(nb.s){
+          if(nb.s===a.s&&ck!==start){const path=[];for(let p=ck;p!==start;p=prev.get(p))path.push(p);return{path,a:start,b:k}}
+          continue;
+        }
+        prev.set(k,ck);q.push([nc,nr]);
+      }
+    }
+  }
+  return null;
+}
+function resolve(){
+  let d;
+  while(d=findDelivery()){
+    const pts=d.path.length*10;score+=pts;
+    for(const k of[...d.path,d.a,d.b])g[k/C|0][k%C]=null;
+    flashes.push({k:d.b,t:performance.now(),txt:'+'+pts});
+    spawnPair();
+  }
+}
+function place(c,r){
+  if(over||anim||g[r][c])return;
+  g[r][c]={m:hand[sel].m};hand.splice(sel,1);sel=0;
+  resolve();
+  for(let rr=0;rr<R;rr++){const w=wind[rr];if(w){const row=g[rr];g[rr]=row.map((_,cc)=>row[wrap(cc-w)])}}
+  storm.c=wrap(storm.c+wind[storm.r]);
+  anim={t0:performance.now()};
+}
+function endWind(){
+  anim=null;
+  for(let dr=0;dr<2;dr++)for(let dc=0;dc<2;dc++){const rr=storm.r+dr,cc=wrap(storm.c+dc),cell=g[rr][cc];if(cell&&!cell.s)g[rr][cc]=null}
+  resolve();
+  turn++;while(hand.length<3)hand.push(newTile());
+  if(turn>=TURNS||!empties().length){over=true;if(score>best){best=score;try{localStorage.setItem('route548best',best)}catch(e){}}}
+}
+function inStorm(c,r,sc){return(r===storm.r||r===storm.r+1)&&(c===sc||c===wrap(sc+1))}
+
+function road(m,px,py,s=1,col='#d8d2c4'){
+  const cx=px+CS/2*s,cy=py+CS/2*s;x.lineCap='round';
+  for(const[lw,cl]of[[18*s,'#1a1410'],[11*s,col]]){
+    x.strokeStyle=cl;x.lineWidth=lw;x.beginPath();
+    for(let d=0;d<4;d++)if(m>>d&1){x.moveTo(cx,cy);x.lineTo(cx+DX[d]*CS/2*s,cy+DY[d]*CS/2*s)}
+    x.stroke();
+  }
+}
+function station(s,px,py){
+  x.fillStyle=COLS[s];x.strokeStyle='#fff';x.lineWidth=3;
+  x.beginPath();x.arc(px+CS/2,py+CS/2,19,0,7);x.fill();x.stroke();
+}
+function drawStorm(sc,off,dashed){
+  x.save();x.beginPath();x.rect(OX,OY,GW,GH);x.clip();
+  for(const sh of[-GW,0,GW]){
+    const px=OX+sc*CS+off+sh,py=OY+storm.r*CS;
+    x.beginPath();x.ellipse(px+CS,py+CS,CS-4,CS-10,0,0,7);
+    if(dashed){x.setLineDash([6,5]);x.strokeStyle='#ff5a3c';x.lineWidth=2;x.stroke();x.setLineDash([])}
+    else{x.fillStyle='rgba(200,50,30,.45)';x.fill();x.strokeStyle='rgba(255,120,80,.8)';x.lineWidth=2;x.stroke()}
+  }
+  x.restore();
+}
+function draw(now){
+  let t=1;if(anim){t=Math.min(1,(now-anim.t0)/ANIM);if(t>=1)endWind()}
+  const off=r=>anim?-wind[r]*CS*(1-t):0;
+  x.fillStyle='#0b0705';x.fillRect(0,0,cv.width,cv.height);
+  x.fillStyle='#e8dcc8';x.font='16px monospace';x.textAlign='left';
+  x.fillText(`Turn ${Math.min(turn+1,TURNS)}/${TURNS}   Score ${score}   Best ${best}`,OX,26);
+  for(let r=0;r<R;r++){
+    const y=OY+r*CS,w=wind[r];
+    x.fillStyle=BANDS[r];x.fillRect(OX,y,GW,CS);
+    x.fillStyle=w?'#f0a860':'#6a5a48';x.font='bold 15px monospace';x.textAlign='center';
+    const ar=w>0?'›'.repeat(w):w<0?'‹'.repeat(-w):'·';
+    x.fillText(ar,OX/2,y+CS/2+5);x.fillText(ar,OX+GW+OX/2,y+CS/2+5);
+    x.save();x.beginPath();x.rect(OX,y,GW,CS);x.clip();
+    x.strokeStyle='rgba(255,220,180,.07)';x.lineWidth=1;
+    for(let c=0;c<C;c++){
+      x.strokeRect(OX+c*CS+.5,y+.5,CS-1,CS-1);
+      const cell=g[r][c];if(!cell)continue;
+      for(const sh of[-GW,0,GW]){const px=OX+c*CS+off(r)+sh;cell.s?station(cell.s,px,y):road(cell.m,px,y)}
+    }
+    x.restore();
+  }
+  drawStorm(storm.c,off(storm.r),false);
+  if(hover&&!anim&&!over&&!g[hover[1]][hover[0]]){
+    const[c,r]=hover,m=hand[sel].m,nc=wrap(c+wind[r]),nsc=wrap(storm.c+wind[storm.r]);
+    x.globalAlpha=.35;road(m,OX+c*CS,OY+r*CS);x.globalAlpha=1;
+    drawStorm(nsc,0,true);
+    const doomed=inStorm(nc,r,nsc);
+    x.globalAlpha=.6;road(m,OX+nc*CS,OY+r*CS,1,doomed?'#ff6050':'#9fe0ff');x.globalAlpha=1;
+    x.setLineDash([5,4]);x.strokeStyle=doomed?'#ff6050':'#9fe0ff';x.lineWidth=2;
+    x.strokeRect(OX+nc*CS+3,OY+r*CS+3,CS-6,CS-6);x.setLineDash([]);
+  }
+  flashes=flashes.filter(f=>now-f.t<900);
+  for(const f of flashes){const k=f.k,p=(now-f.t)/900;x.globalAlpha=1-p;x.fillStyle='#fff';x.font='bold 20px monospace';x.textAlign='center';
+    x.fillText(f.txt,OX+(k%C)*CS+CS/2,OY+(k/C|0)*CS+CS/2-p*30);x.globalAlpha=1}
+  x.textAlign='left';x.font='14px monospace';x.fillStyle='#bba88c';x.fillText('Hand:',OX,HY-10);
+  for(let i=0;i<3;i++){
+    const px=OX+i*96,h=hand[i];
+    x.fillStyle='#2a1c12';x.fillRect(px,HY,80,80);
+    x.strokeStyle=i===sel?'#f2c94c':'#5a4430';x.lineWidth=i===sel?3:1;x.strokeRect(px,HY,80,80);
+    if(h)road(h.m,px+8,HY+8);
+    x.fillStyle='#bba88c';x.fillText(i+1,px+4,HY+14);
+  }
+  if(over){
+    x.fillStyle='rgba(0,0,0,.7)';x.fillRect(OX,OY,GW,GH);x.fillStyle='#f0a860';x.textAlign='center';
+    x.font='bold 32px monospace';x.fillText('GAME OVER',OX+GW/2,OY+GH/2-10);
+    x.font='18px monospace';x.fillText(`Score ${score}  ·  Best ${best}  ·  press Restart`,OX+GW/2,OY+GH/2+24);
+  }
+  requestAnimationFrame(draw);
+}
+function cellAt(e){
+  const b=cv.getBoundingClientRect(),mx=e.clientX-b.left,my=e.clientY-b.top;
+  return{mx,my,c:Math.floor((mx-OX)/CS),r:Math.floor((my-OY)/CS)};
+}
+cv.addEventListener('mousemove',e=>{const{c,r}=cellAt(e);hover=c>=0&&c<C&&r>=0&&r<R?[c,r]:null});
+cv.addEventListener('mouseleave',()=>hover=null);
+cv.addEventListener('click',e=>{
+  const{mx,my,c,r}=cellAt(e);
+  if(c>=0&&c<C&&r>=0&&r<R)return place(c,r);
+  for(let i=0;i<3;i++)if(mx>=OX+i*96&&mx<OX+i*96+80&&my>=HY&&my<HY+80)sel=i;
+});
+cv.addEventListener('contextmenu',e=>{e.preventDefault();if(hand[sel])hand[sel].m=rot(hand[sel].m)});
+addEventListener('keydown',e=>{
+  if(e.key==='r'||e.key==='R'){if(hand[sel])hand[sel].m=rot(hand[sel].m)}
+  else if('123'.includes(e.key)&&e.key)sel=+e.key-1;
+});
+document.getElementById('rs').onclick=init;
+init();requestAnimationFrame(draw);
+</script></body></html>

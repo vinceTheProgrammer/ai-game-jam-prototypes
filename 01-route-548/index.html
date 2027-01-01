@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Route 548</title>
+<style>
+body{margin:0;background:#120d09;color:#e8dcc4;font-family:monospace;display:flex;flex-direction:column;align-items:center;padding-top:10px}
+button{background:#3a2a1c;color:#e8dcc4;border:1px solid #8b5a2b;padding:4px 14px;font:inherit;cursor:pointer;margin-bottom:8px}
+button:hover{background:#4d3824}
+canvas{display:block;background:#0a0705;cursor:pointer}
+</style>
+</head>
+<body>
+<button id="restart">Restart</button>
+<canvas id="c" width="680" height="620"></canvas>
+<script>
+(function(){
+'use strict';
+const COLS=9,ROWS=7,CS=60,X0=70,Y0=60,TURNS=30,WAIT=150;
+const HX=220,HY=492,W=680,H=620;
+const BAND=['#c9a66b','#d98b4a','#8b5a2b'];
+const SCOL={red:'#e74c3c',blue:'#3498db',green:'#2ecc71',yellow:'#f1c40f'};
+const COLORS=Object.keys(SCOL);
+const BASE=[5,3,11,15];            // straight, curve, T, cross (N=1,E=2,S=4,W=8)
+const DX=[0,1,0,-1],DY=[-1,0,1,0],OPP=[2,3,0,1];
+const cvs=document.getElementById('c'),ctx=cvs.getContext('2d');
+const restartBtn=document.getElementById('restart');
+let G,hand,sel,wind,storm,turn,score,best=0,over,anim,hover,msg;
+try{best=+localStorage.getItem('route548-best')||0;}catch(e){}
+
+const rnd=n=>Math.floor(Math.random()*n);
+const wrapC=c=>((c%COLS)+COLS)%COLS;
+const rotM=(m,r)=>r===0?m:(((m<<r)|(m>>(4-r)))&15);
+const tileMask=t=>rotM(BASE[t.type],t.rot);
+const newTile=()=>({type:rnd(4),rot:rnd(4)});
+
+function genWind(){
+  const w=[];let nz=0;
+  for(let r=0;r<ROWS;r++){w[r]=rnd(5)-2;if(w[r])nz++;}
+  while(nz<4){const r=rnd(ROWS);if(!w[r]){w[r]=(rnd(2)?1:-1)*(1+rnd(2));nz++;}}
+  return w;
+}
+function emptyCells(){
+  const a=[];
+  for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++)if(!G[r][c].road&&!G[r][c].st)a.push([r,c]);
+  return a;
+}
+function spawnStation(col){
+  const e=emptyCells();
+  if(!e.length)return;
+  const [r,c]=e[rnd(e.length)];
+  G[r][c].st=col;
+}
+function spawnPair(){const col=COLORS[rnd(COLORS.length)];spawnStation(col);spawnStation(col);}
+function init(){
+  G=[];
+  for(let r=0;r<ROWS;r++){G.push([]);for(let c=0;c<COLS;c++)G[r].push({road:0,st:null});}
+  wind=genWind();
+  storm={r:rnd(ROWS-1),c:rnd(COLS)};
+  hand=[newTile(),newTile(),newTile()];
+  sel=0;turn=0;score=0;over=false;anim=null;msg='';
+  spawnPair();spawnPair();
+}
+
+// BFS over connected road edges from station (r0,c0) to another station of the same colour.
+// Stations connect on all sides. Returns {path,roads} (path[0]=end, last=start) or null.
+function findLink(r0,c0){
+  const col=G[r0][c0].st,prev=new Array(ROWS*COLS).fill(-2),q=[r0*COLS+c0];
+  prev[q[0]]=-1;
+  for(let qi=0;qi<q.length;qi++){
+    const id=q[qi],r=(id/COLS)|0,c=id%COLS,cell=G[r][c];
+    for(let d=0;d<4;d++){
+      const nr=r+DY[d];
+      if(nr<0||nr>=ROWS)continue;
+      const nc=wrapC(c+DX[d]),nid=nr*COLS+nc;
+      if(prev[nid]!==-2)continue;
+      const n=G[nr][nc];
+      if(!(cell.st||((cell.road>>d)&1)))continue;
+      if(!(n.st||((n.road>>OPP[d])&1)))continue;
+      prev[nid]=id;
+      if(n.st===col){
+        const path=[];
+        for(let x=nid;x!==-1;x=prev[x])path.push(x);
+        const roads=path.filter(x=>G[(x/COLS)|0][x%COLS].road).length;
+        if(roads)return {path,roads};
+      }
+      q.push(nid);
+    }
+  }
+  return null;
+}
+function oneDelivery(){
+  for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++){
+    if(!G[r][c].st)continue;
+    const L=findLink(r,c);
+    if(!L)continue;
+    for(const id of L.path)G[(id/COLS)|0][id%COLS].road=0;
+    const end=L.path[0],start=L.path[L.path.length-1];
+    G[(end/COLS)|0][end%COLS].st=null;
+    G[(start/COLS)|0][start%COLS].st=null;
+    score+=L.roads*10;
+    msg='Delivered '+L.roads+' road tiles: +'+(L.roads*10);
+    spawnPair();
+    return true;
+  }
+  return false;
+}
+function place(r,c){
+  if(anim||over||!hand[sel])return;
+  const cell=G[r][c];
+  if(cell.road||cell.st)return;
+  cell.road=tileMask(hand[sel]);
+  hand.splice(sel,1);sel=0;msg='';
+  while(oneDelivery());
+  anim={start:performance.now()};
+}
+function endGame(){
+  over=true;
+  if(score>best){best=score;try{localStorage.setItem('route548-best',String(best));}catch(e){}}
+}
+// Runs when the wind slide finishes: shift rows, drift storm, destroy storm roads, deliver, refill.
+function finishWind(){
+  const nw=[];
+  for(let r=0;r<ROWS;r++){
+    nw.push(new Array(COLS));
+    for(let c=0;c<COLS;c++)nw[r][wrapC(c+wind[r])]=G[r][c];
+  }
+  G=nw;
+  storm.c=wrapC(storm.c+wind[storm.r]);
+  for(let dr=0;dr<2;dr++)for(let dc=0;dc<2;dc++){
+    const rr=storm.r+dr,cc=wrapC(storm.c+dc);
+    if(rr<ROWS)G[rr][cc].road=0;
+  }
+  anim=null;turn++;
+  while(oneDelivery());
+  while(hand.length<3)hand.push(newTile());
+  if(turn>=TURNS||!emptyCells().length)endGame();
+}
+function rotateSel(){if(hand[sel]&&!anim)hand[sel].rot=(hand[sel].rot+1)%4;}
+
+function drawRoads(cx,cy,mask,s,a){
+  ctx.save();
+  ctx.globalAlpha=a;ctx.strokeStyle='#f4ecd8';ctx.lineWidth=Math.max(6,s*0.16);ctx.lineCap='round';
+  ctx.beginPath();
+  for(let d=0;d<4;d++)if((mask>>d)&1){
+    ctx.moveTo(cx,cy);ctx.lineTo(cx+DX[d]*s/2,cy+DY[d]*s/2);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+function drawCell(cell,x,y){
+  const cx=x+CS/2,cy=y+CS/2;
+  if(cell.road)drawRoads(cx,cy,cell.road,CS,1);
+  if(cell.st){
+    ctx.beginPath();ctx.arc(cx,cy,CS*0.22,0,Math.PI*2);
+    ctx.fillStyle=SCOL[cell.st];ctx.fill();
+    ctx.lineWidth=2;ctx.strokeStyle='#000';ctx.stroke();
+  }
+}
+function drawArrow(x,y,w){
+  if(!w){ctx.fillStyle='#888';ctx.beginPath();ctx.arc(x,y,2,0,Math.PI*2);ctx.fill();return;}
+  const d=Math.sign(w),L=4+Math.abs(w)*5,tip=x+d*L/2;
+  ctx.strokeStyle=ctx.fillStyle=w>0?'#ffd27f':'#9fd8ff';
+  ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(x-d*L/2,y);ctx.lineTo(tip,y);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(tip,y);ctx.lineTo(tip-d*6,y-4);ctx.lineTo(tip-d*6,y+4);ctx.closePath();ctx.fill();
+}
+function draw(now){
+  const t=anim?Math.min(1,(now-anim.start)/WAIT):0;
+  ctx.fillStyle='#0a0705';ctx.fillRect(0,0,W,H);
+
+  ctx.fillStyle='#e8dcc4';ctx.font='bold 16px monospace';
+  ctx.fillText('ROUTE 548',X0,28);
+  ctx.font='14px monospace';
+  ctx.fillText('Score '+score+'   Turn '+Math.min(turn+1,TURNS)+'/'+TURNS+'   Best '+best,X0+130,28);
+  ctx.fillStyle='#ffd27f';ctx.font='12px monospace';ctx.fillText(msg,X0,48);
+
+  // bands + grid
+  ctx.save();
+  ctx.beginPath();ctx.rect(X0,Y0,COLS*CS,ROWS*CS);ctx.clip();
+  for(let r=0;r<ROWS;r++){ctx.fillStyle=BAND[r%3];ctx.fillRect(X0,Y0+r*CS,COLS*CS,CS);}
+  ctx.fillStyle='rgba(10,6,3,0.6)';ctx.fillRect(X0,Y0,COLS*CS,ROWS*CS);
+  ctx.strokeStyle='rgba(0,0,0,0.3)';ctx.lineWidth=1;
+  for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++)ctx.strokeRect(X0+c*CS+.5,Y0+r*CS+.5,CS,CS);
+
+  // cells (slide during wind animation; drawn with wrap copies)
+  for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++){
+    const x=X0+(c+wind[r]*t)*CS,y=Y0+r*CS;
+    for(const k of [-COLS,0,COLS])drawCell(G[r][c],x+k*CS,y);
+  }
+  // storm (red spot, 2x2, drifts with its row)
+  const sw=wind[storm.r]*t;
+  for(let dr=0;dr<2;dr++)for(let dc=0;dc<2;dc++){
+    const rr=storm.r+dr;if(rr>=ROWS)continue;
+    for(const k of [-COLS,0,COLS]){
+      ctx.fillStyle='rgba(220,50,40,0.35)';
+      ctx.fillRect(X0+(storm.c+dc+sw)*CS+k*CS,Y0+rr*CS,CS,CS);
+    }
+  }
+  // ghost: where the selected tile will be after this turn's wind
+  if(hover&&!anim&&!over&&hand[sel]){
+    const cell=G[hover.r][hover.c];
+    if(!cell.road&&!cell.st){
+      const tc=wrapC(hover.c+wind[hover.r]),x=X0+tc*CS,y=Y0+hover.r*CS;
+      ctx.fillStyle='rgba(255,230,140,0.18)';ctx.fillRect(x+2,y+2,CS-4,CS-4);
+      drawRoads(x+CS/2,y+CS/2,tileMask(hand[sel]),CS,0.45);
+      ctx.setLineDash([4,3]);ctx.strokeStyle='#ffe58a';ctx.strokeRect(x+2,y+2,CS-4,CS-4);ctx.setLineDash([]);
+    }
+  }
+  ctx.restore();
+
+  // wind arrows at both row ends
+  for(let r=0;r<ROWS;r++){
+    const yc=Y0+r*CS+CS/2;
+    drawArrow(X0-30,yc,wind[r]);
+    drawArrow(X0+COLS*CS+30,yc,wind[r]);
+  }
+
+  // hand
+  for(let i=0;i<3;i++){
+    const x=HX+i*90,y=HY;
+    ctx.fillStyle=i===sel?'#5a3d22':'#2a1d13';ctx.fillRect(x,y,64,56);
+    if(i===sel){ctx.strokeStyle='#ffe58a';ctx.lineWidth=2;ctx.strokeRect(x,y,64,56);}
+    if(hand[i])drawRoads(x+32,y+28,tileMask(hand[i]),56,1);
+    ctx.fillStyle='#e8dcc4';ctx.font='11px monospace';ctx.fillText(String(i+1),x+4,y+12);
+  }
+  ctx.fillStyle='#e8dcc4';ctx.font='12px monospace';ctx.fillText('HAND',X0,HY+32);
+
+  // how-to
+  ctx.fillStyle='#b8a98a';ctx.font='11px monospace';
+  ctx.fillText('1) Click an empty cell to place the selected tile. Keys 1-3 pick a tile, R or right-click rotates.',X0-50,580);
+  ctx.fillText('2) Each turn the WIND shifts every row. Roads only link where edges line up after the shift.',X0-50,596);
+  ctx.fillText('3) Join two same-colour stations by road to deliver. Red spot destroys roads under it.',X0-50,612);
+
+  if(over){
+    ctx.fillStyle='rgba(0,0,0,0.7)';ctx.fillRect(X0,Y0,COLS*CS,ROWS*CS);
+    ctx.fillStyle='#ffe58a';ctx.font='bold 26px monospace';ctx.textAlign='center';
+    ctx.fillText('GAME OVER',X0+COLS*CS/2,Y0+ROWS*CS/2-10);
+    ctx.font='16px monospace';
+    ctx.fillText('Score '+score+'   Best '+best,X0+COLS*CS/2,Y0+ROWS*CS/2+20);
+    ctx.fillText('Press Restart',X0+COLS*CS/2,Y0+ROWS*CS/2+44);
+    ctx.textAlign='left';
+  }
+}
+function frame(){
+  const now=performance.now();
+  if(anim&&now-anim.start>=WAIT)finishWind();
+  draw(now);
+  requestAnimationFrame(frame);
+}
+function pt(e){
+  const b=cvs.getBoundingClientRect();
+  return {x:(e.clientX-b.left)*(W/b.width),y:(e.clientY-b.top)*(H/b.height)};
+}
+function cellAt(x,y){
+  const c=Math.floor((x-X0)/CS),r=Math.floor((y-Y0)/CS);
+  return (r>=0&&r<ROWS&&c>=0&&c<COLS)?{r,c}:null;
+}
+cvs.addEventListener('mousemove',e=>{const p=pt(e);hover=cellAt(p.x,p.y);});
+cvs.addEventListener('mouseleave',()=>{hover=null;});
+cvs.addEventListener('click',e=>{
+  const p=pt(e);
+  if(p.y>=HY&&p.y<HY+56){
+    const i=Math.floor((p.x-HX)/90);
+    if(i>=0&&i<3&&(p.x-HX)-i*90<64&&i<hand.length&&!anim)sel=i;
+    return;
+  }
+  const h=cellAt(p.x,p.y);
+  if(h)place(h.r,h.c);
+});
+cvs.addEventListener('contextmenu',e=>{e.preventDefault();rotateSel();});
+document.addEventListener('keydown',e=>{
+  if(e.key==='r'||e.key==='R')rotateSel();
+  else if(e.key>='1'&&e.key<='3'){const i=+e.key-1;if(i<hand.length&&!anim)sel=i;}
+});
+restartBtn.addEventListener('click',()=>{init();});
+
+init();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

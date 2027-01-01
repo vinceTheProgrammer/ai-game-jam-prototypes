@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pukara</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:Georgia,serif;color:#f3ead2;user-select:none}
+canvas{display:block}
+#hud{position:fixed;left:12px;top:10px;font:600 15px/1.4 monospace;text-shadow:0 1px 2px #000;pointer-events:none}
+#bar{position:fixed;right:12px;top:12px;width:220px;height:12px;background:#0008;border:1px solid #fff8;pointer-events:none}
+#fill{height:100%;width:100%;background:#e8c04a}
+#center{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;pointer-events:none;text-shadow:0 2px 6px #000}
+#center h1{font-size:60px;margin:0 0 10px;letter-spacing:4px}
+#center p{font-size:19px;margin:8px}
+</style>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.185.0/build/three.module.js"}}</script>
+</head>
+<body>
+<div id="hud"></div><div id="bar"><div id="fill"></div></div><div id="center"></div>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- constants and data
+const G = 16, N = G * G, C = (G - 1) / 2;
+const SX = 7, SZ = 2, SHRINE = SZ * G + SX, SHRINE_MAX = 20;
+const PX0 = 7, PZ0 = 13, INF = 1e9, BEST_KEY = 'pukara_best_time';
+const NB = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+const SPEC = {
+  g: { hp: 1, spd: 1.8, dmg: 1, dS: 2, hh: 0.45 },
+  a: { hp: 1, spd: 1.5, dmg: 1, dS: 2, hh: 0.45 },
+  G: { hp: 3, spd: 0.85, dmg: 2, dS: 3, hh: 0.9 }
+};
+const STAGES = [
+  { name: 'I. The Stone Gap', rocks: [[0, 8, 2, 8], [4, 8, 11, 8], [13, 8, 15, 8]], sp: [[2, 15], [5, 15], [9, 15], [13, 15]], groups: [['g', 6, 2.2]] },
+  { name: 'II. The Funnel', rocks: [[0, 9, 5, 9], [10, 9, 15, 9]], sp: [[0, 15], [4, 15], [11, 15], [15, 15], [7, 15]], groups: [['g', 10, 1.4]] },
+  { name: 'III. Arrows', rocks: [[0, 9, 6, 9], [9, 9, 15, 9]], sp: [[1, 15], [14, 15], [8, 15]], groups: [['g', 6, 2.5], ['a', 4, 3]] },
+  { name: 'IV. Giants', rocks: [[0, 10, 4, 10], [11, 10, 15, 10]], sp: [[0, 15], [15, 15], [7, 15]], groups: [['g', 5, 2], ['G', 2, 6], ['g', 4, 1.5], ['G', 2, 6]] },
+  { name: 'V. Dawn Siege', night: true, siege: 90, rocks: [[0, 11, 2, 11], [13, 11, 15, 11]], sp: [[1, 15], [7, 15], [14, 15], [0, 12], [15, 12]] }
+];
+const rnd = (a, b) => a + Math.random() * (b - a);
+const idx = (x, z) => z * G + x;
+const inb = (x, z) => x >= 0 && z >= 0 && x < G && z < G;
+const W = c => c - C;
+const fmt = t => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`;
+
+// ---------- three.js setup
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, 0.1, 120);
+const hemi = new THREE.HemisphereLight(0xdfefff, 0x445533, 1.0);
+const sun = new THREE.DirectionalLight(0xffffff, 1.1);
+sun.position.set(-6, 14, 8);
+scene.add(hemi, sun);
+addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); });
+const hud = document.getElementById('hud'), fill = document.getElementById('fill'), center = document.getElementById('center');
+
+const GEO = {
+  tile: new THREE.BoxGeometry(0.98, 0.2, 0.98), block: new THREE.BoxGeometry(0.96, 0.96, 0.96),
+  rock: new THREE.BoxGeometry(0.98, 1.5, 0.98), stone: new THREE.BoxGeometry(0.45, 0.3, 0.45),
+  club: new THREE.BoxGeometry(0.18, 0.9, 0.18), body: new THREE.BoxGeometry(0.5, 0.9, 0.5),
+  arrow: new THREE.BoxGeometry(0.07, 0.07, 0.5), part: new THREE.BoxGeometry(0.12, 0.12, 0.12),
+  e: { g: new THREE.BoxGeometry(0.6, 0.9, 0.6), a: new THREE.BoxGeometry(0.5, 0.9, 0.5), G: new THREE.BoxGeometry(1.3, 1.8, 1.3) }
+};
+const L = c => new THREE.MeshLambertMaterial({ color: c });
+const MT = [L(0x5f7d3c), L(0x6a8a43)], MROCK = L(0x4a4f55), MH = [null, L(0x9a8f7c), L(0xb3a78f), L(0xcbbfa6)];
+const MSTONE = L(0x8c8c94), MSHRINE = L(0xb8a88a), MGOLD = new THREE.MeshLambertMaterial({ color: 0xe8c04a, emissive: 0x553300 });
+const MEN = { g: L(0xb5533c), a: L(0x3c7ab5), G: L(0x7a3e7a) }, MPL = L(0xe0b040), MCLUB = L(0x6b4a2b), MARROW = L(0x3a2a1a);
+
+// ---------- audio and particles
+let AC = null;
+function blip(f, d, type = 'square', v = 0.06) {
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain(), t = AC.currentTime;
+    o.type = type; o.frequency.value = f; g.gain.value = v;
+    g.gain.exponentialRampToValueAtTime(0.0001, t + d);
+    o.connect(g); g.connect(AC.destination); o.start(t); o.stop(t + d);
+  } catch (e) { }
+}
+const parts = [];
+function burst(x, y, z, col, n, up) {
+  for (let k = 0; k < n; k++) {
+    const m = new THREE.Mesh(GEO.part, new THREE.MeshBasicMaterial({ color: col }));
+    m.position.set(x, y, z); scene.add(m);
+    parts.push({ m, vx: rnd(-2, 2), vy: rnd(1, 1 + up), vz: rnd(-2, 2), life: 0.6 });
+  }
+}
+function updateParticles(dt) {
+  for (const p of parts) {
+    p.life -= dt; p.vy -= 9 * dt;
+    p.m.position.x += p.vx * dt; p.m.position.y += p.vy * dt; p.m.position.z += p.vz * dt;
+    if (p.life <= 0) { scene.remove(p.m); p.m.material.dispose(); p.dead = true; }
+  }
+  for (let k = parts.length - 1; k >= 0; k--) if (parts[k].dead) parts.splice(k, 1);
+}
+
+// ---------- game state
+let S = null, phase = 'title', stageIdx = 0, campT = 0, blocksUsed = 0, bannerT = 0, clearT = 0;
+let shake = 0, hitStop = 0, camX = 0, camZ = 0, lastCenter = null, endInfo = null;
+const keys = new Set();
+
+function buildQueue(st) {
+  const q = [];
+  if (st.siege) {
+    for (let t = 1.5; t < st.siege; t += 1.8) { const r = Math.random(); q.push({ t, type: r < 0.6 ? 'g' : r < 0.85 ? 'a' : 'G' }); }
+  } else {
+    let t = 1.5;
+    for (const [type, n, every] of st.groups) for (let i = 0; i < n; i++, t += every) q.push({ t, type });
+  }
+  return q;
+}
+
+function loadStage(i) {
+  if (S && S.group) scene.remove(S.group);
+  const st = STAGES[i];
+  S = {
+    st, group: new THREE.Group(), h: new Uint8Array(N), rock: new Uint8Array(N), stone: new Uint8Array(N),
+    cellG: new Array(N), enemies: [], arrows: [], q: buildQueue(st), t: 0, spi: 0,
+    px: PX0, pz: PZ0, cell: PZ0 * G + PX0, carry: 0, hp: 5, inv: 0, fx: 0, fz: -1, acd: 0, swing: 0,
+    shrineHp: SHRINE_MAX, dead: false, fields: [null, null], dirtyF: true, dirty: new Set()
+  };
+  camX = W(PX0); camZ = W(PZ0);
+  scene.background = new THREE.Color(st.night ? 0x141b2d : 0xb9d3e3);
+  scene.fog = new THREE.Fog(scene.background, 26, 52);
+  hemi.intensity = st.night ? 0.5 : 1.0; sun.intensity = st.night ? 0.3 : 1.1;
+  for (const [x0, z0, x1, z1] of st.rocks) for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) S.rock[idx(x, z)] = 1;
+  for (let z = 0; z < G; z++) for (let x = 0; x < G; x++) {
+    const j = idx(x, z), rock = S.rock[j] === 1;
+    const m = new THREE.Mesh(rock ? GEO.rock : GEO.tile, rock ? MROCK : MT[(x + z) & 1]);
+    m.position.set(W(x), rock ? 0.75 : -0.1, W(z)); S.group.add(m);
+  }
+  const sh = new THREE.Group();
+  const base = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.25, 0.9), MSHRINE);
+  const pil = new THREE.Mesh(new THREE.BoxGeometry(0.45, 1.5, 0.45), MSHRINE);
+  const top = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.25, 0.7), MGOLD);
+  base.position.y = 0.125; pil.position.y = 1.0; top.position.y = 1.875;
+  sh.add(base, pil, top); sh.position.set(W(SX), 0, W(SZ)); S.group.add(sh);
+  const pg = new THREE.Group(), body = new THREE.Mesh(GEO.body, MPL), piv = new THREE.Group();
+  const club = new THREE.Mesh(GEO.club, MCLUB), carried = new THREE.Mesh(GEO.block, MSTONE);
+  body.position.y = 0.45; piv.position.set(0, 0.7, 0); club.position.set(0, -0.2, 0.45); piv.add(club);
+  carried.position.set(0, 1.5, 0); carried.scale.setScalar(0.6); pg.add(body, piv, carried); S.group.add(pg);
+  S.pm = { g: pg, piv, carried };
+  S.prev = new THREE.Mesh(GEO.block, new THREE.MeshBasicMaterial({ color: 0x55ff88, transparent: true, opacity: 0.45 }));
+  S.prev.visible = false; S.group.add(S.prev);
+  scene.add(S.group);
+}
+
+// ---------- pathing: fields[0] = climbing grunts/archers, fields[1] = giants (smash)
+function gf() { if (S.dirtyF) { buildFields(); S.dirtyF = false; } return S.fields; }
+function buildFields() {
+  for (const giant of [0, 1]) {
+    const f = new Int32Array(N).fill(INF), q = [];
+    for (const [dx, dz] of NB) {
+      const x = SX + dx, z = SZ + dz;
+      if (inb(x, z) && !S.rock[idx(x, z)]) { f[idx(x, z)] = 0; q.push(idx(x, z)); }
+    }
+    for (let k = 0; k < q.length; k++) {
+      const b = q[k], bx = b % G, bz = (b / G) | 0;
+      for (const [dx, dz] of NB) {
+        const x = bx + dx, z = bz + dz;
+        if (!inb(x, z)) continue;
+        const a = idx(x, z);
+        if (a === SHRINE || S.rock[a] || f[a] !== INF) continue;
+        if (!giant && S.h[b] - S.h[a] > 1) continue; // a->b needs h[b]-h[a] <= 1
+        f[a] = f[b] + 1; q.push(a);
+      }
+    }
+    S.fields[giant] = f;
+  }
+}
+// every alive enemy and every spawn must still reach the shrine
+function pathOK(skip) {
+  const [f0, f1] = gf();
+  for (const e of S.enemies) if (e.alive && e.ci !== skip && e.ti !== skip && (e.type === 'G' ? f1 : f0)[e.ci] >= INF) return false;
+  for (const [x, z] of S.st.sp) if (f0[idx(x, z)] >= INF) return false;
+  return true;
+}
+function canPlace(i) {
+  if (i < 0 || S.rock[i] || i === SHRINE || S.h[i] >= 3 || S.stone[i] || i === S.cell) return false;
+  S.h[i]++; S.dirtyF = true;
+  const ok = pathOK(i);
+  S.h[i]--; S.dirtyF = true;
+  return ok;
+}
+function frontIdx() {
+  const cx = S.cell % G, cz = (S.cell / G) | 0;
+  let dx = 0, dz = 0;
+  if (Math.abs(S.fx) > Math.abs(S.fz)) dx = Math.sign(S.fx); else dz = Math.sign(S.fz) || -1;
+  return inb(cx + dx, cz + dz) ? idx(cx + dx, cz + dz) : -1;
+}
+function markCell(i) { S.dirty.add(i); S.dirtyF = true; }
+function rebuildCell(i) {
+  let g = S.cellG[i];
+  if (!g) { g = new THREE.Group(); g.position.set(W(i % G), 0, W((i / G) | 0)); S.group.add(g); S.cellG[i] = g; }
+  g.clear();
+  for (let k = 1; k <= S.h[i]; k++) { const m = new THREE.Mesh(GEO.block, MH[k]); m.position.y = k - 0.5; g.add(m); }
+  if (S.stone[i]) { const m = new THREE.Mesh(GEO.stone, MSTONE); m.position.y = S.h[i] + 0.15; m.rotation.y = 0.4; g.add(m); }
+}
+
+// ---------- player actions
+function enterCell(i) {
+  if (S.carry) return;
+  if (S.stone[i] > 0) { S.stone[i]--; S.carry = 1; markCell(i); blip(520, 0.08, 'triangle', 0.06); }
+  else if (S.h[i] > 0) { S.h[i]--; S.carry = 1; markCell(i); blip(400, 0.08, 'triangle', 0.06); }
+}
+function tryMove(nx, nz) {
+  const cx = Math.round(nx), cz = Math.round(nz);
+  if (!inb(cx, cz)) return false;
+  const i = idx(cx, cz);
+  if (i !== S.cell) {
+    if (S.rock[i] || i === SHRINE) return false;
+    if (S.carry && S.h[i] > 0) return false;
+    S.cell = i; enterCell(i);
+  }
+  return true;
+}
+// carrying with no walkable or placeable neighbour: raise own cell under you, else the stone crumbles
+function stuckCheck() {
+  if (!S.carry) return;
+  const cx = S.cell % G, cz = (S.cell / G) | 0;
+  for (const [dx, dz] of NB) {
+    const x = cx + dx, z = cz + dz;
+    if (!inb(x, z)) continue;
+    const j = idx(x, z);
+    if (!S.rock[j] && j !== SHRINE && S.h[j] === 0) return;
+    if (canPlace(j)) return;
+  }
+  if (S.h[S.cell] < 3) {
+    S.h[S.cell]++; S.dirtyF = true;
+    if (pathOK(-1)) { markCell(S.cell); S.carry = 0; blocksUsed++; return; }
+    S.h[S.cell]--; S.dirtyF = true;
+  }
+  S.carry = 0; blip(100, 0.15, 'sawtooth', 0.05);
+}
+function place() {
+  const i = frontIdx();
+  if (!canPlace(i)) { blip(140, 0.12, 'square', 0.04); return; }
+  for (const e of S.enemies) if (e.alive && (e.ci === i || e.ti === i)) killEnemy(e, true);
+  S.h[i]++; S.carry = 0; blocksUsed++; markCell(i);
+  blip(330, 0.12, 'triangle', 0.08);
+  burst(W(i % G), S.h[i], W((i / G) | 0), 0xc9bca4, 6, 2);
+}
+function swingNow() {
+  S.acd = 0.3; S.swing = 0.22; blip(220, 0.08, 'triangle', 0.07);
+  const fl = Math.hypot(S.fx, S.fz) || 1, fx = S.fx / fl, fz = S.fz / fl;
+  for (const e of S.enemies) {
+    if (!e.alive) continue;
+    const dx = e.x - S.px, dz = e.z - S.pz, d = Math.hypot(dx, dz);
+    if (d > 1.6 || d === 0) continue;
+    if ((dx * fx + dz * fz) / d < 0.35) continue;
+    hurtEnemy(e, 1, dx / d, dz / d);
+  }
+}
+function onAction() {
+  if (phase === 'title' || phase === 'end') return startCampaign();
+  if (phase !== 'play') return;
+  if (S.carry) place(); else if (S.acd <= 0) swingNow();
+}
+
+// ---------- combat
+function hurtEnemy(e, dmg, ux, uz) {
+  e.hp -= dmg; e.flash = 0.12;
+  if (e.hp <= 0) return killEnemy(e, false);
+  const nx = e.x + ux, nz = e.z + uz, cx = Math.round(nx), cz = Math.round(nz);
+  if (inb(cx, cz)) {
+    const j = idx(cx, cz);
+    if (!S.rock[j] && j !== SHRINE && Math.abs(S.h[j] - S.h[e.ci]) <= 1) { e.x = nx; e.z = nz; e.ci = j; e.ti = -1; }
+  }
+}
+function killEnemy(e, crushed) {
+  if (!e.alive) return;
+  e.alive = false; S.group.remove(e.m);
+  burst(e.x - C, e.y + 0.5, e.z - C, 0xb8b0a0, 10, 3);
+  if (!crushed) { S.stone[e.ci] += e.type === 'G' ? 2 : 1; markCell(e.ci); }
+  if (e.type === 'G') { hitStop = 0.08; shake = Math.max(shake, 0.5); blip(90, 0.3, 'sawtooth', 0.1); }
+  else blip(260, 0.08, 'square', 0.05);
+}
+function hitShrine(n) {
+  S.shrineHp -= n; hitStop = Math.max(hitStop, 0.03); shake = Math.max(shake, 0.25);
+  blip(120, 0.15, 'sawtooth', 0.06); burst(W(SX), 1.4, W(SZ), 0xe8c04a, 5, 2);
+  if (S.shrineHp <= 0) S.dead = true;
+}
+function hurtPlayer(n) {
+  if (S.inv > 0 || S.dead) return;
+  S.hp -= n; S.inv = 0.9; shake = Math.max(shake, 0.35); hitStop = Math.max(hitStop, 0.05);
+  blip(90, 0.25, 'sawtooth', 0.08); burst(W(S.px), 0.8, W(S.pz), 0xaa2222, 8, 3);
+  if (S.hp <= 0) S.dead = true;
+}
+function spawn(type) {
+  const [x, z] = S.st.sp[S.spi++ % S.st.sp.length], j = idx(x, z);
+  const e = { type, ci: j, ti: -1, x, z, y: S.h[j], hp: SPEC[type].hp, cd: 0, sc: 1.5, flash: 0, alive: true };
+  e.m = new THREE.Mesh(GEO.e[type], MEN[type].clone());
+  S.group.add(e.m); S.enemies.push(e);
+}
+function los(x0, z0, x1, z1) {
+  const sc = idx(Math.round(x0), Math.round(z0)), n = Math.ceil(Math.hypot(x1 - x0, z1 - z0) * 4);
+  for (let k = 1; k < n; k++) {
+    const t = k / n, j = idx(Math.round(x0 + (x1 - x0) * t), Math.round(z0 + (z1 - z0) * t));
+    if (j !== sc && (S.rock[j] || S.h[j] > 0)) return false;
+  }
+  return true;
+}
+function fire(x, z, tx, tz) {
+  const dx = tx - x, dz = tz - z, d = Math.hypot(dx, dz) || 1;
+  const m = new THREE.Mesh(GEO.arrow, MARROW); m.rotation.y = Math.atan2(dx, dz); S.group.add(m);
+  S.arrows.push({ x, z, dx: dx / d, dz: dz / d, m, life: 3, s: idx(Math.round(x), Math.round(z)) });
+  blip(700, 0.05, 'triangle', 0.02);
+}
+function updArrows(dt) {
+  for (const a of S.arrows) {
+    a.x += a.dx * 7 * dt; a.z += a.dz * 7 * dt; a.life -= dt;
+    const cx = Math.round(a.x), cz = Math.round(a.z);
+    let hit = a.life <= 0 || !inb(cx, cz);
+    if (!hit) { const j = idx(cx, cz); if (j !== a.s && (S.rock[j] || S.h[j] > 0)) hit = true; }
+    if (!hit && Math.hypot(a.x - S.px, a.z - S.pz) < 0.45) { hurtPlayer(1); hit = true; }
+    if (!hit && Math.hypot(a.x - SX, a.z - SZ) < 0.5) { hitShrine(2); hit = true; }
+    if (hit) { a.dead = true; S.group.remove(a.m); } else a.m.position.set(W(a.x), 0.9, W(a.z));
+  }
+  S.arrows = S.arrows.filter(a => !a.dead);
+}
+function updEnemy(e, dt, f0, f1) {
+  const sp = SPEC[e.type];
+  e.flash = Math.max(0, e.flash - dt); e.cd = Math.max(0, e.cd - dt);
+  if (e.cd <= 0 && Math.hypot(e.x - S.px, e.z - S.pz) < 0.75) { hurtPlayer(sp.dmg); e.cd = 0.9; }
+  const giant = e.type === 'G' || f0[e.ci] >= INF, f = giant ? f1 : f0, c = e.ci, fc = f[c];
+  if (e.ti < 0) {
+    if (fc === 0) {
+      if (e.type !== 'a' && e.cd <= 0) { hitShrine(sp.dS); e.cd = 1; }
+    } else if (!(e.type === 'a' && fc <= 3)) {
+      for (const [dx, dz] of NB) {
+        const x = (c % G) + dx, z = ((c / G) | 0) + dz;
+        if (!inb(x, z)) continue;
+        const n = idx(x, z);
+        if (S.rock[n] || n === SHRINE || f[n] !== fc - 1) continue;
+        if (S.h[n] - S.h[c] > 1) {
+          if (!giant) continue;
+          if (e.cd <= 0) { S.h[n]--; markCell(n); e.cd = 0.6; shake = Math.max(shake, 0.12); burst(W(x), 1, W(z), 0x9a8f7c, 6, 2); }
+          break;
+        }
+        e.ti = n; break;
+      }
+    }
+  }
+  if (e.ti >= 0) {
+    const tx = e.ti % G, tz = (e.ti / G) | 0, dx = tx - e.x, dz = tz - e.z, d = Math.hypot(dx, dz), st = sp.spd * dt;
+    if (d <= st) { e.x = tx; e.z = tz; e.ci = e.ti; e.ti = -1; }
+    else { e.x += dx / d * st; e.z += dz / d * st; }
+  }
+  if (e.type === 'a' && fc <= 3) {
+    e.sc -= dt;
+    if (e.sc <= 0) {
+      if (Math.hypot(S.px - e.x, S.pz - e.z) < 7 && los(e.x, e.z, S.px, S.pz)) { fire(e.x, e.z, S.px, S.pz); e.sc = 2.2; }
+      else if (los(e.x, e.z, SX, SZ)) { fire(e.x, e.z, SX, SZ); e.sc = 2.2; }
+      else e.sc = 0.4;
+    }
+  }
+  e.y += (S.h[e.ci] - e.y) * Math.min(1, dt * 8);
+  e.m.position.set(e.x - C, e.y + sp.hh, e.z - C);
+  e.m.material.emissive.setHex(e.flash > 0 ? 0x666666 : 0);
+}
+
+// ---------- stage flow
+function simulate(dt) {
+  campT += dt; S.t += dt; S.inv -= dt; S.acd -= dt; S.swing = Math.max(0, S.swing - dt);
+  let ix = 0, iz = 0;
+  if (keys.has('a') || keys.has('arrowleft')) ix -= 1;
+  if (keys.has('d') || keys.has('arrowright')) ix += 1;
+  if (keys.has('w') || keys.has('arrowup')) iz -= 1;
+  if (keys.has('s') || keys.has('arrowdown')) iz += 1;
+  const m = Math.hypot(ix, iz);
+  if (m > 0) {
+    ix /= m; iz /= m; S.fx = ix; S.fz = iz;
+    const sp = (S.carry ? 2.6 : 4.6) * dt;
+    const nx = S.px + ix * sp; if (tryMove(nx, S.pz)) S.px = nx;
+    const nz = S.pz + iz * sp; if (tryMove(S.px, nz)) S.pz = nz;
+  }
+  stuckCheck();
+  while (S.q.length && S.q[0].t <= S.t) spawn(S.q.shift().type);
+  const [f0, f1] = gf();
+  for (const e of S.enemies) if (e.alive) updEnemy(e, dt, f0, f1);
+  updArrows(dt);
+  S.enemies = S.enemies.filter(e => e.alive);
+  if (S.dead) { loadStage(stageIdx); return; }
+  if (S.st.siege ? S.t >= S.st.siege : (!S.q.length && !S.enemies.length)) { phase = 'clear'; clearT = 1.2; }
+}
+function updatePlayerVisual() {
+  const pm = S.pm;
+  pm.g.position.set(S.px - C, S.h[S.cell], S.pz - C);
+  pm.g.rotation.y = Math.atan2(S.fx, S.fz);
+  pm.piv.rotation.y = S.swing > 0 ? 1.2 - (1 - S.swing / 0.22) * 2.4 : 0;
+  pm.carried.visible = S.carry > 0;
+  pm.g.visible = !(S.inv > 0 && Math.floor(performance.now() / 80) % 2 === 0);
+  const fi = phase === 'play' && S.carry ? frontIdx() : -1;
+  S.prev.visible = fi >= 0;
+  if (fi >= 0) {
+    S.prev.position.set(W(fi % G), S.h[fi] + 0.5, W((fi / G) | 0));
+    S.prev.material.color.setHex(canPlace(fi) ? 0x55ff88 : 0xff5555);
+  }
+}
+function updateCamera(dt) {
+  camX += (S.px - C - camX) * Math.min(1, dt * 5);
+  camZ += (S.pz - C - camZ) * Math.min(1, dt * 5);
+  shake *= Math.exp(-dt * 9);
+  camera.position.set(camX + (Math.random() - 0.5) * shake, 20, camZ + 13 + (Math.random() - 0.5) * shake);
+  camera.lookAt(camX, 0, camZ);
+}
+function setCenter(key, html) { if (key !== lastCenter) { lastCenter = key; center.innerHTML = html; } }
+function startCampaign() { stageIdx = 0; campT = 0; blocksUsed = 0; loadStage(0); phase = 'banner'; bannerT = 1.5; }
+function nextStage() {
+  stageIdx++;
+  if (stageIdx >= STAGES.length) { finish(); phase = 'end'; return; }
+  loadStage(stageIdx); phase = 'banner'; bannerT = 1.5;
+}
+function finish() {
+  let best = NaN;
+  try { best = parseFloat(localStorage.getItem(BEST_KEY)); } catch (e) { }
+  if (!(best > 0) || campT < best) { best = campT; try { localStorage.setItem(BEST_KEY, String(campT)); } catch (e) { } }
+  endInfo = { t: campT, best, score: blocksUsed + Math.floor(campT) };
+}
+function step(raw, dt) {
+  if (phase === 'banner') { bannerT -= raw; if (bannerT <= 0) phase = 'play'; }
+  else if (phase === 'clear') { clearT -= raw; if (clearT <= 0) nextStage(); }
+  else if (phase === 'play' && dt > 0) simulate(dt);
+  for (const i of S.dirty) rebuildCell(i);
+  S.dirty.clear();
+  updatePlayerVisual();
+  updateParticles(raw);
+  updateCamera(raw);
+  if (phase === 'title') setCenter('title', `<h1>PUKARA</h1><p>Jach'a Pukara</p><p>WASD move · click swing · click place · Space to begin</p>`);
+  else if (phase === 'banner') setCenter('b' + stageIdx, `<h1>${STAGES[stageIdx].name}</h1>`);
+  else if (phase === 'end') setCenter('end', `<h1>The pukara stands at dawn</h1><p>Time ${fmt(endInfo.t)} · Blocks used ${blocksUsed} · Score ${endInfo.score}</p><p>Best time ${fmt(endInfo.best)}</p><p>Click or Space to play again</p>`);
+  else setCenter('', '');
+  const live = phase === 'play' || phase === 'banner' || phase === 'clear';
+  hud.textContent = live ? `${S.st.name}   HP ${S.hp}   ${S.carry ? 'carrying stone' : 'hands free'}   ${fmt(campT)}` : '';
+  fill.style.width = (S.shrineHp / SHRINE_MAX * 100) + '%';
+}
+
+// ---------- input
+addEventListener('keydown', e => {
+  const k = e.code === 'Space' ? 'space' : e.key.toLowerCase();
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'space'].includes(k)) e.preventDefault();
+  if (k === 'space' && !e.repeat) onAction();
+  keys.add(k);
+});
+addEventListener('keyup', e => keys.delete(e.code === 'Space' ? 'space' : e.key.toLowerCase()));
+addEventListener('mousedown', e => { if (e.button === 0) onAction(); });
+
+// ---------- main loop (rAF scheduled first, dt clamped, per-frame try/catch)
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const raw = Math.min(0.05, Math.max(0, (now - last) / 1000));
+  last = now;
+  try {
+    let dt = raw;
+    if (hitStop > 0) { hitStop -= raw; dt = 0; }
+    step(raw, dt);
+  } catch (err) { console.error(err); }
+  try { renderer.render(scene, camera); } catch (err) { console.error(err); }
+}
+loadStage(0);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

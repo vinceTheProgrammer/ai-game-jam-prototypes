@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dune Sculptor</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#e8c992;font-family:Georgia,serif;color:#4a3419;user-select:none}
+canvas{position:fixed;inset:0;display:block;touch-action:none}
+.ov{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;pointer-events:none;transition:opacity .3s;background:rgba(232,201,146,.85)}
+.ov.hidden{opacity:0}
+.ov.clear{background:transparent;text-shadow:0 0 8px #fff6d0}
+h1{font-size:clamp(32px,6vw,64px);margin:0 0 14px;letter-spacing:4px}
+.big{font-size:clamp(24px,4vw,44px);margin:0}
+p{font-size:18px;margin:6px}
+#hud{position:fixed;top:10px;left:12px;font:600 15px monospace;white-space:pre;background:rgba(255,245,220,.65);padding:6px 10px;border-radius:6px;pointer-events:none}
+#flash{position:fixed;inset:0;opacity:0;pointer-events:none;background:#a02020}
+</style>
+</head>
+<body>
+<div id="hud"></div>
+<div id="flash"></div>
+<div id="title" class="ov"><h1>DUNE SCULPTOR</h1><p>Drag to blow sand · Right-drag to dig · Click to begin</p></div>
+<div id="intro" class="ov hidden clear"><p id="introTxt" class="big"></p></div>
+<div id="end" class="ov hidden"><h1>The temple opens</h1><p id="endTxt"></p><p>Click to play again</p></div>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.185.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- constants ----------
+const N = 64, V = N + 1, HALF = 32;
+const MAX_RISE = 0.9, SCRAMBLE_RISE = 2.0, STUCK_SCRAMBLE = 2.5;
+const PILGRIM_SPEED = 2.2, HAZ_COST = 200, STAGE_TIMEOUT = 90;
+const CLAMP_LO = -4, CLAMP_HI = 9;
+const DI = [1, -1, 0, 0, 1, 1, -1, -1], DJ = [0, 0, 1, -1, 1, -1, 1, -1];
+const SKY = 0xe8c992;
+const $ = id => document.getElementById(id);
+const cl = (v, a, b) => (v < a ? a : v > b ? b : v);
+const idx = (i, j) => j * V + i;
+const wx = k => (k % V) - HALF;
+const wz = k => ((k / V) | 0) - HALF;
+const toK = (x, z) => idx(cl(Math.round(x + HALF), 0, N), cl(Math.round(z + HALF), 0, N));
+const fmt = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+
+// hz: 1 = gap (trench) unlatched, 2 = quicksand unlatched. Latched cells become solid (hz 0).
+const STAGES = [
+  { name: 'Trench Crossing', walls: 1, trench: 1, ruin: { x: -6, z: -4, type: 'bridge', mound: 1.5 }, start: [-26, 0], goal: [26, 0], need: 'goal' },
+  { name: 'Cliff Ramp', walls: 1, cliff: 1, start: [-26, 0], goal: [26, 0], need: 'goal' },
+  { name: 'Scorpion Sweep', scorp: 4, start: [-26, 0], goal: [26, 0], need: 'all' },
+  { name: 'Sandstorm Crossing', walls: 1, trench: 1, storm: 1, scorp: 1, ruin: { x: -6, z: -4, type: 'bridge', mound: 1.5 }, start: [-26, 0], goal: [26, 0], need: 'goal' },
+  { name: 'Temple Door', storm: 1, scorp: 3, qs: [[-8, -4, 1.5], [6, 5, 1.5]], ruin: { x: 20, z: 0, type: 'door', mound: 3 }, start: [-26, 0], goal: [20, 0], need: 'goal' },
+];
+
+// ---------- seeded layout RNG (seed 'Braunton Burrows') ----------
+let rs = 1;
+function rnd() { rs = (rs + 0x6d2b79f5) >>> 0; let t = rs; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }
+const SEED = [...'Braunton Burrows'].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+
+// ---------- three.js setup ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.prepend(renderer.domElement);
+const cv = renderer.domElement;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(SKY);
+scene.fog = new THREE.Fog(SKY, 40, 90);
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 200);
+scene.add(new THREE.HemisphereLight(0xfff4dd, 0x8a6a3a, 1.5));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4); sun.position.set(-10, 25, 8); scene.add(sun);
+
+const heights = new Float32Array(V * V), base = new Float32Array(V * V), field = new Float32Array(V * V);
+const hz = new Uint8Array(V * V), lock = new Uint8Array(V * V), colors = new Float32Array(V * V * 3);
+const geo = new THREE.PlaneGeometry(N, N, N, N); geo.rotateX(-Math.PI / 2); // vertex k = iy*V+ix -> (ix-32, iy-32)
+geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+const terrain = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true }));
+terrain.frustumCulled = false; scene.add(terrain);
+
+const M = c => new THREE.MeshLambertMaterial({ color: c });
+const matStone = M(0x8a7050), matDoor = M(0x6e5336), matScorp = M(0x4a2f1a), matBody = M(0xb8462a), matSkin = M(0xf2d3a6);
+const beamMat = new THREE.MeshBasicMaterial({ color: 0xfff2b0, transparent: true, opacity: 0.5, depthWrite: false, side: THREE.DoubleSide });
+const scBody = new THREE.BoxGeometry(0.7, 0.3, 1.0), scTail = new THREE.SphereGeometry(0.18, 8, 6);
+const pilgrimMesh = new THREE.Group();
+const pBody = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.35, 0.9, 8), matBody); pBody.position.y = 0.45;
+const pHead = new THREE.Mesh(new THREE.SphereGeometry(0.22, 10, 8), matSkin); pHead.position.y = 1.1;
+pilgrimMesh.add(pBody, pHead); scene.add(pilgrimMesh);
+
+const pGeo = new THREE.BoxGeometry(0.16, 0.16, 0.16), parts = [];
+for (let p = 0; p < 160; p++) { const m = new THREE.Mesh(pGeo, new THREE.MeshBasicMaterial({ transparent: true })); m.visible = false; scene.add(m); parts.push({ m, v: new THREE.Vector3(), life: 0, max: 1, g: 9 }); }
+let pIdx = 0;
+function burst(x, y, z, n, col, spd, g = 9) {
+  for (let q = 0; q < n; q++) {
+    const p = parts[pIdx]; pIdx = (pIdx + 1) % parts.length;
+    p.m.visible = true; p.m.position.set(x, y, z);
+    p.v.set((Math.random() - 0.5) * spd, Math.random() * spd * 0.8 + 1, (Math.random() - 0.5) * spd);
+    p.life = p.max = 0.5 + Math.random() * 0.5; p.g = g;
+    p.m.material.color.set(col); p.m.material.opacity = 1; p.m.scale.setScalar(0.6 + Math.random() * 0.8);
+  }
+}
+function updParts(dt) {
+  for (const p of parts) {
+    if (p.life <= 0) continue;
+    p.life -= dt;
+    if (p.life <= 0) { p.m.visible = false; continue; }
+    p.v.y -= p.g * dt; p.m.position.addScaledVector(p.v, dt); p.m.material.opacity = p.life / p.max;
+  }
+}
+
+// ---------- audio (WebAudio blips) ----------
+let AC = null;
+function blip(f, dur = 0.12, type = 'square', vol = 0.05, f2 = f) {
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    const t = AC.currentTime, o = AC.createOscillator(), g = AC.createGain();
+    o.type = type; o.frequency.setValueAtTime(f, t); o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(AC.destination); o.start(t); o.stop(t + dur + 0.02);
+  } catch (e) { /* audio unavailable */ }
+}
+
+// ---------- game state ----------
+const titleEl = $('title'), introEl = $('intro'), introTxt = $('introTxt'), endEl = $('end'), endTxt = $('endTxt');
+const hud = $('hud'), flashEl = $('flash');
+const show = (el, on) => el.classList.toggle('hidden', !on);
+const P = { x: 0, z: 0, tk: 0, stuck: 0, done: false, fieldT: 0, trail: 0 };
+let stageIdx = 0, S = STAGES[0], ruins = [], scorps = [], hzList = [], stageGroup = null, goalK = 0, goalW = [0, 0];
+let state = 'title', stageT = 0, campT = 0, deaths = 0, score = 0, shake = 0, hitstop = 0, flashA = 0;
+let introT = 0, clearT = 0, endAt = 0, hudT = 0, camLX = -26, camLZ = 0;
+let stormOn = false, stormT = 3, stormP = [0, 0], stormDir = [1, 0];
+let mx = 0, my = 0, btn = -1, prev = null, wind = [1, 0];
+let best = null;
+try { const b = parseFloat(localStorage.getItem('dune_sculptor_best')); if (isFinite(b)) best = b; } catch (e) { /* no storage */ }
+
+// ---------- terrain generation ----------
+function bump(ci, cj, amt) {
+  for (let dj = -2; dj <= 2; dj++) for (let di = -2; di <= 2; di++) {
+    const i = ci + di, j = cj + dj; if (i < 0 || j < 0 || i > N || j > N) continue;
+    const w = 1 - Math.hypot(di, dj) / 3; if (w > 0) heights[idx(i, j)] += amt * w;
+  }
+}
+function genTerrain(n) {
+  const st = STAGES[n]; S = st; stageIdx = n;
+  rs = (SEED + n * 7919) >>> 0;
+  const s1 = rnd() * 6.28, s2 = rnd() * 6.28;
+  lock.fill(0); hzList = [];
+  for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) {
+    const k = idx(i, j), z = Math.abs(j - HALF);
+    let h = 0.5 * Math.sin(i * 0.2 + s1) * Math.cos(j * 0.17 + s2) + 0.25 * Math.sin(i * 0.37 - j * 0.11);
+    if (st.walls && z >= 7) h += 4;
+    if (st.cliff && i >= 38) h += 3.2;
+    base[k] = h; hz[k] = 0;
+    if (st.trench && i >= 31 && i <= 33 && z <= 5) { h = -2.5; hz[k] = 1; }
+    for (const [x, zc, r] of st.qs || []) if (Math.hypot(i - x - HALF, j - zc - HALF) <= r) { h = -1.2; hz[k] = 2; }
+    heights[k] = h;
+    if (hz[k]) hzList.push(k);
+  }
+  if (stageGroup) scene.remove(stageGroup);
+  stageGroup = new THREE.Group(); scene.add(stageGroup);
+  ruins = [];
+  if (st.ruin) {
+    const R = st.ruin, ci = R.x + HALF, cj = R.z + HALF, k = idx(ci, cj);
+    bump(ci, cj, R.mound);
+    const obj = new THREE.Group(); obj.visible = false; stageGroup.add(obj);
+    let beam = null;
+    if (R.type === 'bridge') {
+      const stone = new THREE.Mesh(new THREE.BoxGeometry(1, 0.8, 1), matStone); stone.position.set(R.x, base[k] + 0.4, R.z);
+      const slab = new THREE.Mesh(new THREE.BoxGeometry(3, 0.4, 1), matStone); slab.position.set(0, -0.4, -4);
+      obj.add(stone, slab);
+    } else {
+      const door = new THREE.Mesh(new THREE.BoxGeometry(2.6, 3.4, 0.8), matDoor); door.position.set(R.x, base[k] + 1.7, R.z);
+      beam = new THREE.Mesh(new THREE.CylinderGeometry(1.2, 2.6, 36, 16, 1, true), beamMat); beam.position.set(R.x, base[k] + 18, R.z);
+      obj.add(door, beam);
+    }
+    lock[k] = 1;
+    ruins.push({ k, top: base[k] + 0.6, obj, type: R.type, revealed: false, beam });
+  }
+  scorps = [];
+  for (let s = 0; s < (st.scorp || 0); s++) {
+    let i = 0, j = 0, tries = 0;
+    do {
+      i = 8 + Math.floor(rnd() * 40); j = 10 + Math.floor(rnd() * 44); tries++;
+    } while (tries < 300 && (hz[idx(i, j)] || heights[idx(i, j)] > 2.5 || Math.hypot(i - 6, j - 32) < 12 || Math.hypot(i - 58, j - 32) < 8));
+    const k = idx(i, j), m = new THREE.Group();
+    const body = new THREE.Mesh(scBody, matScorp), tail = new THREE.Mesh(scTail, matScorp);
+    tail.position.set(0, 0.3, -0.6); m.add(body, tail); stageGroup.add(m);
+    scorps.push({ k, x: wx(k), z: wz(k), base: heights[k], alive: true, t: 0.5, m });
+  }
+  P.x = st.start[0]; P.z = st.start[1]; P.tk = toK(P.x, P.z);
+  P.stuck = 0; P.done = false; P.fieldT = 0; P.trail = 0;
+  goalK = toK(st.goal[0], st.goal[1]); goalW = st.goal;
+}
+
+// ---------- wind sculpting ----------
+function smooth(ci, cj, r) {
+  for (let dj = -r; dj <= r; dj++) for (let di = -r; di <= r; di++) {
+    const i = ci + di, j = cj + dj; if (i < 1 || j < 1 || i >= N || j >= N) continue;
+    const k = idx(i, j); if (hz[k] || lock[k]) continue;
+    const avg = (heights[k - 1] + heights[k + 1] + heights[k - V] + heights[k + V]) * 0.25;
+    heights[k] += (avg - heights[k]) * 0.12;
+  }
+}
+// lift sand under (ci,cj) and deposit it `reach` cells downwind along (dx,dz)
+function windOp(ci, cj, dx, dz, str, dt, reach) {
+  let taken = 0;
+  for (let dj = -2; dj <= 2; dj++) for (let di = -2; di <= 2; di++) {
+    const i = ci + di, j = cj + dj; if (i < 0 || j < 0 || i > N || j > N) continue;
+    const w = 1 - Math.hypot(di, dj) / 3; if (w <= 0) continue;
+    const k = idx(i, j), a = Math.max(0, Math.min(heights[k] - CLAMP_LO, 1.6 * str * w * dt));
+    heights[k] -= a; taken += a;
+  }
+  const tx = Math.round(ci + dx * reach), ty = Math.round(cj + dz * reach);
+  const cells = []; let sw = 0;
+  for (let dj = -2; dj <= 2; dj++) for (let di = -2; di <= 2; di++) {
+    const i = tx + di, j = ty + dj; if (i < 0 || j < 0 || i > N || j > N) continue;
+    const w = 1 - Math.hypot(di, dj) / 3; if (w <= 0) continue;
+    cells.push(idx(i, j), w); sw += w;
+  }
+  if (sw > 0) for (let q = 0; q < cells.length; q += 2) heights[cells[q]] = Math.min(CLAMP_HI, heights[cells[q]] + taken * cells[q + 1] / sw);
+  smooth(tx, ty, 3);
+}
+function updateStorm(dt) {
+  stormT -= dt;
+  if (stormT <= 0) {
+    stormOn = !stormOn; stormT = stormOn ? 4 : 6;
+    if (stormOn) {
+      const a = Math.random() * 6.28; stormDir = [Math.cos(a), Math.sin(a)];
+      stormP = [12 + Math.random() * 36, 14 + Math.random() * 36];
+      blip(90, 0.6, 'sawtooth', 0.04, 70);
+    }
+  }
+  if (!stormOn) return;
+  stormP[0] += stormDir[0] * 4 * dt; stormP[1] += stormDir[1] * 4 * dt;
+  if (stormP[0] < 2 || stormP[1] < 2 || stormP[0] > N - 2 || stormP[1] > N - 2) { stormOn = false; stormT = 6; return; }
+  const ci = Math.round(stormP[0]), cj = Math.round(stormP[1]), k = idx(ci, cj);
+  windOp(ci, cj, stormDir[0], stormDir[1], 0.7, dt, 3);
+  if (Math.random() < dt * 8) burst(wx(k), heights[k] + 0.5, wz(k), 2, 0xe6cf9a, 3, 3);
+  shake = Math.max(shake, 0.04);
+}
+
+// ---------- events ----------
+function reveal(r) {
+  r.revealed = true; r.obj.visible = true;
+  hitstop = Math.max(hitstop, 0.1); shake = Math.max(shake, 0.5); flashA = 0.4; flashEl.style.background = '#fff6d0';
+  burst(wx(r.k), heights[r.k] + 1, wz(r.k), 30, 0xfff0b0, 7);
+  blip(660, 0.4, 'sine', 0.1, 990);
+  if (r.type === 'bridge') for (let i = 31; i <= 33; i++) { const k = idx(i, 28); heights[k] = -0.6; hz[k] = 0; }
+}
+function latchHazards() {
+  for (const k of hzList) {
+    if (hz[k] === 1 && heights[k] >= -1.0) hz[k] = 0;
+    else if (hz[k] === 2 && heights[k] >= -0.3) hz[k] = 0;
+  }
+}
+function die() {
+  deaths++; score = Math.max(0, score - 50);
+  flashA = 0.7; flashEl.style.background = '#a02020'; shake = 0.6; hitstop = Math.max(hitstop, 0.06);
+  burst(P.x, 0.6, P.z, 24, 0xc9a060, 7); blip(160, 0.35, 'sawtooth', 0.07, 50);
+  startStage(stageIdx, false);
+}
+function clearStage() {
+  score += 500 + Math.max(0, 60 - stageT) * 5;
+  state = 'clear'; clearT = 1.6; hitstop = 0.15; shake = 0.3; flashA = 0.3; flashEl.style.background = '#fff6d0';
+  introTxt.textContent = stageIdx + 1 < STAGES.length ? 'Stage clear' : 'The sands are still';
+  show(introEl, true);
+  burst(P.x, heights[toK(P.x, P.z)] + 1, P.z, 30, 0xffe9a0, 8);
+  blip(523, 0.12, 'square', 0.06, 784); setTimeout(() => blip(784, 0.2, 'square', 0.06, 1046), 120);
+}
+function endGame() {
+  state = 'end'; show(introEl, false);
+  if (best === null || campT < best) { best = campT; try { localStorage.setItem('dune_sculptor_best', String(best)); } catch (e) { /* no storage */ } }
+  endTxt.textContent = `Time ${fmt(campT)}  ·  Score ${score}  ·  Deaths ${deaths}  ·  Best ${best === null ? '--' : fmt(best)}`;
+  show(endEl, true); endAt = performance.now();
+}
+function startStage(n, intro) {
+  genTerrain(n); stageT = 0; stormOn = false; stormT = 3; hitstop = 0; prev = null;
+  if (intro) { state = 'intro'; introT = 1.5; introTxt.textContent = `Stage ${n + 1}: ${STAGES[n].name}`; show(introEl, true); }
+  else state = 'play';
+}
+function startCampaign() { score = 0; deaths = 0; campT = 0; show(titleEl, false); startStage(0, true); }
+
+// ---------- flow field pathing ----------
+const heap = [];
+function hpush(d, k) {
+  heap.push([d, k]); let i = heap.length - 1;
+  while (i > 0) { const p = (i - 1) >> 1; if (heap[p][0] <= heap[i][0]) break; [heap[p], heap[i]] = [heap[i], heap[p]]; i = p; }
+}
+function hpop() {
+  const top = heap[0], last = heap.pop();
+  if (heap.length) {
+    heap[0] = last; let i = 0;
+    for (;;) {
+      const l = 2 * i + 1, r = l + 1; let m = i;
+      if (l < heap.length && heap[l][0] < heap[m][0]) m = l;
+      if (r < heap.length && heap[r][0] < heap[m][0]) m = r;
+      if (m === i) break;
+      [heap[m], heap[i]] = [heap[i], heap[m]]; i = m;
+    }
+  }
+  return top;
+}
+// cost of stepping a -> b; Infinity when the step is too steep for this mode
+function edge(a, b, mr) {
+  const rise = heights[b] - heights[a];
+  if (rise > mr) return Infinity;
+  const diag = Math.abs(wx(a) - wx(b)) + Math.abs(wz(a) - wz(b)) === 2 ? 1.41 : 1;
+  let c = diag * Math.max(0.2, 1 + (rise > 0 ? 4 * rise : 0.5 * rise));
+  if (hz[b]) c += HAZ_COST;
+  return c;
+}
+function computeField(mr) {
+  field.fill(Infinity); field[goalK] = 0; heap.length = 0; hpush(0, goalK);
+  while (heap.length) {
+    const [d, u] = hpop();
+    if (d > field[u]) continue;
+    const ui = u % V, uj = (u / V) | 0;
+    for (let q = 0; q < 8; q++) {
+      const vi = ui + DI[q], vj = uj + DJ[q];
+      if (vi < 0 || vj < 0 || vi > N || vj > N) continue;
+      const v = idx(vi, vj), c = edge(v, u, mr);
+      if (c === Infinity) continue;
+      const nd = d + c;
+      if (nd < field[v]) { field[v] = nd; hpush(nd, v); }
+    }
+  }
+}
+function bestNext(k, mr) {
+  const i = k % V, j = (k / V) | 0; let best2 = -1, bc = Infinity;
+  for (let q = 0; q < 8; q++) {
+    const ni = i + DI[q], nj = j + DJ[q];
+    if (ni < 0 || nj < 0 || ni > N || nj > N) continue;
+    const n = idx(ni, nj), c = edge(k, n, mr);
+    if (c === Infinity) continue;
+    const tot = c + field[n];
+    if (tot < bc) { bc = tot; best2 = n; }
+  }
+  return best2;
+}
+function updatePilgrim(dt) {
+  P.fieldT -= dt;
+  const mr = P.stuck > STUCK_SCRAMBLE ? SCRAMBLE_RISE : MAX_RISE;
+  if (P.fieldT <= 0) { P.fieldT = 0.3; computeField(mr); }
+  if (P.done) return;
+  const tx = wx(P.tk), tz = wz(P.tk), dx = tx - P.x, dz = tz - P.z, d = Math.hypot(dx, dz);
+  if (d > 0.05) {
+    const s = Math.min(d, PILGRIM_SPEED * dt) / d;
+    P.x += dx * s; P.z += dz * s;
+    P.trail -= dt;
+    if (P.trail <= 0) { P.trail = 0.25; burst(P.x, heights[toK(P.x, P.z)] + 0.2, P.z, 1, 0xd8b98a, 1, 3); }
+    return;
+  }
+  P.x = tx; P.z = tz;
+  if (hz[P.tk]) { die(); return; }
+  if (P.tk === goalK) { P.done = true; return; }
+  const nk = bestNext(P.tk, mr);
+  if (nk < 0) P.stuck += dt; else { P.stuck = 0; P.tk = nk; }
+}
+function updateScorps(dt) {
+  for (const s of scorps) {
+    if (!s.alive) continue;
+    s.t -= dt;
+    if (s.t <= 0) {
+      s.t = 0.8 + Math.random() * 0.6;
+      const q = (Math.random() * 4) | 0, ni = (s.k % V) + [1, -1, 0, 0][q], nj = ((s.k / V) | 0) + [0, 0, 1, -1][q];
+      if (ni >= 3 && nj >= 3 && ni <= N - 3 && nj <= N - 3) {
+        const n = idx(ni, nj);
+        if (!hz[n] && !lock[n] && Math.abs(heights[n] - heights[s.k]) < 0.6 && heights[n] < s.base + 0.5) { s.k = n; s.base = heights[n]; }
+      }
+    }
+    s.x += (wx(s.k) - s.x) * Math.min(1, dt * 5); s.z += (wz(s.k) - s.z) * Math.min(1, dt * 5);
+    s.m.position.set(s.x, s.base + 0.15, s.z);
+    if (heights[s.k] >= s.base + 0.9) {
+      s.alive = false; score += 100; hitstop = Math.max(hitstop, 0.08); shake = Math.max(shake, 0.35);
+      burst(s.x, s.base + 0.6, s.z, 18, 0xd9b677, 6); blip(520, 0.25, 'triangle', 0.08, 180);
+    } else if (Math.hypot(s.x - P.x, s.z - P.z) < 0.9) { die(); return; }
+  }
+}
+
+// ---------- per-frame simulation ----------
+const ray = new THREE.Raycaster(), mv = new THREE.Vector2();
+function pickTerrain() {
+  mv.set(mx / innerWidth * 2 - 1, -(my / innerHeight) * 2 + 1);
+  ray.setFromCamera(mv, camera);
+  const h = ray.intersectObject(terrain, false)[0];
+  return h ? h.point : null;
+}
+function sim(dt) {
+  if (dt <= 0) return;
+  stageT += dt; campT += dt;
+  if (stageT > STAGE_TIMEOUT) { die(); return; }
+  const hit = pickTerrain();
+  if (hit && btn >= 0) {
+    const ci = Math.round(hit.x + HALF), cj = Math.round(hit.z + HALF);
+    if (prev) {
+      const ddx = hit.x - prev.x, ddz = hit.z - prev.z, L = Math.hypot(ddx, ddz);
+      if (L > 0.03) {
+        wind[0] = wind[0] * 0.6 + ddx / L * 0.4; wind[1] = wind[1] * 0.6 + ddz / L * 0.4;
+        const wl = Math.hypot(wind[0], wind[1]) || 1; wind[0] /= wl; wind[1] /= wl;
+      }
+    }
+    if (btn === 2) windOp(ci, cj, wind[0], wind[1], 2.2, dt, 5); // gust: digs
+    else windOp(ci, cj, wind[0], wind[1], 1, dt, 3);
+    if (Math.random() < dt * 10) burst(hit.x, heights[idx(ci, cj)] + 0.3, hit.z, 2, 0xe6cf9a, 2, 4);
+    prev = { x: hit.x, z: hit.z };
+  } else prev = null;
+  if (S.storm) updateStorm(dt);
+  latchHazards();
+  for (const r of ruins) if (!r.revealed && heights[r.k] <= r.top) reveal(r);
+  updatePilgrim(dt);
+  if (state !== 'play') return;
+  updateScorps(dt);
+  if (state !== 'play') return;
+  if (P.done && (S.need === 'goal' || scorps.every(s => !s.alive))) clearStage();
+}
+
+// ---------- rendering ----------
+function paint() {
+  const pa = geo.attributes.position.array;
+  for (let k = 0; k < V * V; k++) {
+    const h = heights[k], t = cl((h + 1) / 4, 0, 1);
+    let r = 0.84 + 0.1 * t, g = 0.71 + 0.1 * t, b = 0.46 + 0.12 * t;
+    if (hz[k] === 1) { r = 0.18; g = 0.3; b = 0.45; } else if (hz[k] === 2) { r = 0.42; g = 0.27; b = 0.12; }
+    colors[3 * k] = r; colors[3 * k + 1] = g; colors[3 * k + 2] = b;
+    pa[3 * k + 1] = h;
+  }
+  geo.attributes.position.needsUpdate = true; geo.attributes.color.needsUpdate = true;
+  geo.computeVertexNormals(); geo.boundingSphere = null;
+}
+function render(dt) {
+  paint();
+  pilgrimMesh.position.set(P.x, heights[toK(P.x, P.z)], P.z);
+  for (const r of ruins) if (r.revealed && r.beam) r.beam.rotation.y += dt;
+  const k = 1 - Math.exp(-1.5 * dt);
+  camLX += (P.x - camLX) * k; camLZ += (P.z - camLZ) * k;
+  const ox = (Math.random() - 0.5) * shake, oy = (Math.random() - 0.5) * shake;
+  camera.position.set(camLX + ox, 21, camLZ + 13 + oy);
+  camera.lookAt(camLX, 0, camLZ);
+  renderer.render(scene, camera);
+  hudT -= dt;
+  if (hudT <= 0) {
+    hudT = 0.1;
+    hud.textContent = state === 'title' ? '' : `Stage ${stageIdx + 1}/${STAGES.length}  ${S.name}\nTime ${stageT.toFixed(0)}s   Score ${score}   Deaths ${deaths}`;
+  }
+}
+function update(dt) {
+  shake = Math.max(0, shake - dt * 2); flashA = Math.max(0, flashA - dt * 2);
+  flashEl.style.opacity = flashA.toFixed(3);
+  let sdt = dt;
+  if (hitstop > 0) { hitstop -= dt; sdt = 0; }
+  if (state === 'intro') { introT -= dt; if (introT <= 0) { state = 'play'; show(introEl, false); } }
+  else if (state === 'clear') {
+    clearT -= dt;
+    if (clearT <= 0) { if (stageIdx + 1 < STAGES.length) startStage(stageIdx + 1, true); else endGame(); }
+  } else if (state === 'play') sim(sdt);
+  updParts(sdt);
+}
+
+// ---------- input ----------
+cv.addEventListener('pointermove', e => { mx = e.clientX; my = e.clientY; });
+cv.addEventListener('pointerdown', e => {
+  mx = e.clientX; my = e.clientY;
+  if (state === 'title') { startCampaign(); return; }
+  if (state === 'end') {
+    if (performance.now() - endAt > 600) { show(endEl, false); show(titleEl, true); state = 'title'; genTerrain(0); }
+    return;
+  }
+  btn = e.button;
+});
+addEventListener('pointerup', () => { btn = -1; });
+cv.addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+});
+
+// ---------- loop (rAF scheduled first, dt clamped, per-frame try/catch) ----------
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, Math.max(0, (now - last) / 1000)); last = now;
+  try { update(dt); } catch (e) { console.error(e); }
+  try { render(dt); } catch (e) { console.error(e); }
+}
+genTerrain(0);
+camLX = P.x; camLZ = P.z;
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

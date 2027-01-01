@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Evergreen</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#0b0f14;font-family:system-ui,sans-serif;color:#eaf5ea}
+canvas{position:fixed;inset:0;display:block}
+#hud{position:fixed;top:12px;left:14px;right:14px;display:flex;justify-content:space-between;font-weight:600;text-shadow:0 1px 3px #000;pointer-events:none}
+#card{position:fixed;top:36%;left:0;right:0;text-align:center;font-size:44px;font-weight:700;text-shadow:0 2px 10px #000;pointer-events:none}
+#ov{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(5,12,8,.75);cursor:pointer;text-align:center}
+#ov h1{font-size:68px;margin:0;letter-spacing:8px;color:#9be59b}
+#ov .sub{opacity:.85;margin:6px 0 28px;font-size:18px}
+#ov .btn{font-size:24px;padding:10px 28px;border:2px solid #9be59b;border-radius:8px}
+#ov .hint{margin-top:24px;opacity:.7;font-size:15px}
+.hid{display:none!important}
+</style>
+</head>
+<body>
+<div id="hud"><div id="hL"></div><div id="hR"></div></div>
+<div id="card" class="hid"></div>
+<div id="ov"><h1 id="ovT"></h1><div class="sub" id="ovS"></div><div class="btn" id="ovB"></div><div class="hint" id="ovH"></div></div>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.185.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+
+const $ = id => document.getElementById(id);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+const SKY = new THREE.Color(0x1b2530), LEAF_SKY = new THREE.Color(0xa6e3a1), LIVING = new THREE.Color(0x6fcf5a), GREY = new THREE.Color(0x8a8f96);
+scene.background = SKY.clone();
+scene.fog = new THREE.Fog(SKY.clone(), 35, 110);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 300);
+scene.add(new THREE.HemisphereLight(0xcfe8ff, 0x2a2a20, 1.2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.1);
+sun.position.set(-12, 24, 10);
+scene.add(sun);
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+});
+
+const BOX = new THREE.BoxGeometry(1, 1, 1), DOD = new THREE.DodecahedronGeometry(1), SPH = new THREE.SphereGeometry(1, 10, 8);
+const mat = (c, e = 0) => new THREE.MeshLambertMaterial({ color: c, emissive: e });
+const fxMats = {};
+const fxMat = c => fxMats[c] || (fxMats[c] = new THREE.MeshBasicMaterial({ color: c }));
+const block = (x0, x1, y0, y1, z0, z1, c, e, parent) => {
+  const m = new THREE.Mesh(BOX, mat(c, e));
+  m.scale.set(x1 - x0, y1 - y0, z1 - z0);
+  m.position.set((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2);
+  parent.add(m);
+  return m;
+};
+const overlap = (a, b) => a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0 && a.z0 < b.z1 && a.z1 > b.z0;
+const aabb = (p, b) => b && p.x + PR > b.x0 && p.x - PR < b.x1 && p.y < b.y1 && p.y + PH > b.y0 && p.z + PR > b.z0 && p.z - PR < b.z1;
+
+const G = 20, JUMP = 10, SPEED = 6, PR = 0.3, PH = 1.7, SEED_G = 14, THROW = 17;
+const BR_H = [1.4, 3.2, 5.0, 6.8], BR_LEN = 2.4, BR_T = 0.35, TW = 0.4, VINE_LEN = 14;
+const BEST_KEY = 'evergreen_best_time';
+const HINT = 'WASD move · Space jump · Click throws a seed';
+const GROUND = 0x2d4a2f, STONE = 0x5a5f6b, ISLE = 0x6d6a5a, WALL = 0x4d5360, BONE = 0x4a3b2e;
+
+// Stages: 4 stages + finale. Layouts are checked so each is reachable with the seed budget.
+const STAGES = [
+  { name: 'Sapling Ledge', seeds: 5, start: [-4, 0, 0], ground: GROUND, wind: 0, crows: 0,
+    build() { solid(5.6, 10, 0, 5.5, -4, 4, STONE); goalAt(7.5, 9.5, 5.5, 7.5, -1, 1); } },
+  { name: 'Ivy Wall', seeds: 4, start: [-3, 0, 0], ground: GROUND, wind: 0, crows: 0,
+    build() { solid(6, 14, 0, 12, -8, 8, WALL); goalAt(11, 13, 12, 13.6, -1, 1); } },
+  { name: 'Ticking Roots', seeds: 4, start: [-2, 0, 0], ground: GROUND, wind: 0, crows: 0,
+    build() {
+      solid(4.5, 8, 0, 5, -3, 3, ISLE); solid(9, 13, 0, 9.5, -3, 3, ISLE);
+      thorn(10.5, 13, 9.5, -3, -1.6); goalAt(11.5, 12.5, 9.5, 11.3, -0.8, 0.8);
+    } },
+  { name: 'Crows & Wind', seeds: 6, start: [-3, 0, 0], ground: GROUND, wind: 3, crows: 3, cc: [11, 12, 0, 11],
+    build() {
+      solid(4.2, 8, 0, 4, -3, 3, ISLE); solid(9, 13, 0, 8, -3, 3, ISLE); solid(13.8, 18, 0, 12, -3, 3, ISLE);
+      thorn(14.5, 16, 12, 1.6, 3); goalAt(16, 17.5, 12, 14, -0.8, 0.8);
+    } },
+  { name: 'Giant Dead Tree', seeds: 4, start: [-3, 0, 0], ground: GROUND, wind: 2, crows: 3, cc: [14, 18, 0, 12],
+    build() {
+      for (let k = 0; k < 11; k++) solid(2.2 * k + 1, 2.2 * k + 3, 0, 2 * k + 2, -2, 2, BONE);
+      thorn(10.9, 11.8, 10, -1, 1); thorn(17.3, 18.4, 16, -1, 1);
+      solid(25.2, 28, 0, 24, -2.5, 2.5, BONE, { summit: true });
+      deco(25.6, 27.6, 24, 24.08, -2, 2, 0xffd166, 0x553300);
+      deco(28.2, 30.2, 0, 40, -1.2, 1.2, 0x5b4a3a);
+    } },
+];
+
+// ---------- state
+let state = 'title', pausedFrom = 'play', introT = 0, clearT = 0, greenT = 0, greenWait = 0;
+let hitstop = 0, shake = 0, total = 0, stageT = 0, score = 0, stageScore = 0, deaths = 0, stageIdx = 0;
+let seeds = 0, noSeedT = 0, throwCD = 0, stageWinT = 0, windNow = 0, jumpQ = false;
+let yaw = -Math.PI / 2, pitch = 0.1, locked = false, actx = null;
+const keys = {};
+const player = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, ground: false, onVine: false, jumpBlock: 0 };
+const pm = new THREE.Group();
+{ const body = new THREE.Mesh(BOX, mat(0x2f5d3a)); body.scale.set(0.6, 1, 0.5); body.position.y = 0.7;
+  const head = new THREE.Mesh(SPH, mat(0xf1d7b5)); head.scale.setScalar(0.3); head.position.y = 1.45;
+  pm.add(body, head); }
+scene.add(pm);
+
+let world = new THREE.Group(); scene.add(world);
+let SOL = [], statics = [], parts = [], trees = [], vines = [], seedList = [], fruits = [], hazards = [], crows = [], puffs = [];
+let goal = null, groundMesh = null, stageDef = STAGES[0];
+
+// ---------- level building helpers
+function solid(x0, x1, y0, y1, z0, z1, c, o = {}) {
+  const m = block(x0, x1, y0, y1, z0, z1, c, 0, world);
+  statics.push({ x0, x1, y0, y1, z0, z1, plant: true, summit: !!o.summit });
+  return m;
+}
+function deco(x0, x1, y0, y1, z0, z1, c, e = 0) { return block(x0, x1, y0, y1, z0, z1, c, e, world); }
+function thorn(x0, x1, y, z0, z1) { deco(x0, x1, y, y + 0.5, z0, z1, 0x7a2e2e); hazards.push({ x0, x1, y0: y, y1: y + 0.5, z0, z1 }); }
+function goalAt(x0, x1, y0, y1, z0, z1) { deco(x0, x1, y0, y1, z0, z1, 0xffd166, 0x553300); goal = { x0, x1, y0, y1, z0, z1 }; }
+function inSolid(x, y, z) { return SOL.some(b => x > b.x0 && x < b.x1 && y > b.y0 && y < b.y1 && z > b.z0 && z < b.z1); }
+function roomFor(x, y, z) {
+  const bx = { x0: x - TW, x1: x + TW + BR_LEN, y0: y + 0.05, y1: y + 7.5, z0: z - TW, z1: z + TW };
+  return !statics.some(b => overlap(bx, b));
+}
+
+// ---------- effects and audio
+function burst(x, y, z, c, n = 10, sp = 4, life = 0.6) {
+  for (let i = 0; i < n && puffs.length < 260; i++) {
+    const m = new THREE.Mesh(BOX, fxMat(c)); m.scale.setScalar(0.1 + Math.random() * 0.1); m.position.set(x, y, z); scene.add(m);
+    const a = Math.random() * 6.283, b = Math.random() * 3.14;
+    const v = new THREE.Vector3(Math.sin(b) * Math.cos(a), Math.cos(b) * 0.8 + 0.5, Math.sin(b) * Math.sin(a)).multiplyScalar(sp * (0.4 + Math.random() * 0.8));
+    puffs.push({ m, v, life, g: 9 });
+  }
+}
+function streak() {
+  const p = player, m = new THREE.Mesh(BOX, fxMat(0xcfe8ff));
+  m.scale.set(0.9, 0.04, 0.04);
+  m.position.set(p.x + (Math.random() - 0.5) * 18, p.y + Math.random() * 10, p.z + (Math.random() - 0.5) * 18);
+  scene.add(m); puffs.push({ m, v: new THREE.Vector3(windNow * 3, 0, 0), life: 0.9, g: 0 });
+}
+function blip(f, dur = 0.08, type = 'square', vol = 0.06, slide = 1) {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(), g = actx.createGain(), t = actx.currentTime;
+    o.type = type; o.frequency.setValueAtTime(f, t); o.frequency.exponentialRampToValueAtTime(Math.max(30, f * slide), t + dur);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(actx.destination); o.start(t); o.stop(t + dur);
+  } catch (e) { /* audio unavailable */ }
+}
+
+// ---------- trees, vines, crows
+const hOf = t => (t < 3 ? 3.5 * t / 3 : Math.min(7.5, 3.5 + 0.4 * (t - 3)));
+function makeTree(x, y, z) {
+  const g = new THREE.Group(); g.position.set(x, y, z); world.add(g);
+  const t = { x, y, z, age: 0, g, bark: mat(0x6b4a2b), leaf: mat(0x2f9e44), branches: [], parts: [], fruitsDone: false, dying: false };
+  t.trunk = new THREE.Mesh(BOX, t.bark); g.add(t.trunk);
+  t.leaves = new THREE.Mesh(DOD, t.leaf); g.add(t.leaves);
+  t.parts.push({ x0: x - TW, x1: x + TW, y0: y, y1: y, z0: z - TW, z1: z + TW, plant: false, on: true, tree: t });
+  BR_H.forEach((bh, i) => {
+    const b = new THREE.Mesh(BOX, t.bark); b.scale.set(BR_LEN, BR_T, BR_T); b.position.set(TW + BR_LEN / 2, bh + BR_T / 2, 0); b.visible = false;
+    g.add(b); t.branches.push(b);
+    t.parts.push({ x0: x + TW, x1: x + TW + BR_LEN, y0: y + bh, y1: y + bh + BR_T, z0: z - BR_T / 2, z1: z + BR_T / 2, plant: false, on: false, tree: t });
+  });
+  parts.push(...t.parts); trees.push(t);
+}
+function updTree(t, dt) {
+  t.age += dt;
+  const a = t.age, h = hOf(a);
+  t.trunk.scale.set(0.8, Math.max(0.01, h), 0.8); t.trunk.position.y = h / 2;
+  t.parts[0].y1 = t.y + h; t.parts[0].on = !t.dying;
+  t.branches.forEach((b, i) => { const on = h >= BR_H[i] + 0.3; b.visible = on; t.parts[i + 1].on = on && !t.dying; });
+  t.leaves.position.y = h + 0.6;
+  const aging = a > 13;
+  t.leaves.scale.setScalar(1.2 * (aging ? Math.max(0.25, 1 - (a - 13) / 12) : 1));
+  if (aging && !t.fruitsDone) {
+    t.fruitsDone = true;
+    BR_H.forEach(bh => {
+      const m = new THREE.Mesh(SPH, mat(0xffb703, 0x553300)); m.scale.setScalar(0.25); m.position.set(2.5, bh + 0.6, 0); t.g.add(m);
+      fruits.push({ x: t.x + 2.5, y: t.y + bh + 0.6, z: t.z, m, tree: t, dead: false });
+    });
+  }
+  if (aging && Math.random() < dt * 3) burst(t.x + Math.random() * 0.8 - 0.4, t.y + h + 0.6, t.z, 0x3c9d3c, 2, 1.5, 1.0);
+  if (a > 25 && !t.dying) { t.dying = true; t.parts.forEach(p => { p.on = false; }); burst(t.x, t.y + h / 2, t.z, 0x8a8f96, 20, 4, 0.9); }
+  if (t.dying) {
+    const k = Math.min(1, (a - 25) / 0.6);
+    t.bark.color.set(0x6b4a2b).lerp(GREY, k); t.leaf.color.set(0x2f9e44).lerp(GREY, k);
+    t.g.scale.y = Math.max(0.05, 1 - (a - 25) / 1.5);
+  }
+  if (a > 26.5) endTree(t);
+}
+function endTree(t) {
+  world.remove(t.g);
+  parts = parts.filter(p => p.tree !== t); trees = trees.filter(x => x !== t); fruits = fruits.filter(f => f.tree !== t);
+  block(t.x - 0.45, t.x + 0.45, t.y, t.y + 1.2, t.z - 0.18, t.z + 0.18, 0x9aa0a6, 0, world);
+  statics.push({ x0: t.x - 0.45, x1: t.x + 0.45, y0: t.y, y1: t.y + 1.2, z0: t.z - 0.18, z1: t.z + 0.18, plant: false, summit: false });
+  burst(t.x, t.y + 0.6, t.z, 0xb8bcc2, 14, 3, 0.8);
+}
+function makeVine(ax, f, s, ta, y0) {
+  vines.push({ ax, f, s, ta, y0, t: 0, m: block(0, 1, 0, 1, 0, 1, 0x3ca55c, 0, world), bx: null });
+}
+function updVine(v, dt) {
+  v.t += dt;
+  const L = VINE_LEN * Math.min(1, v.t / 3);
+  const a = v.s < 0 ? [v.f - 0.6, v.f] : [v.f, v.f + 0.6], q = [v.ta - 0.7, v.ta + 0.7];
+  v.bx = v.ax === 'x' ? { x0: a[0], x1: a[1], z0: q[0], z1: q[1], y0: v.y0, y1: v.y0 + L }
+                      : { x0: q[0], x1: q[1], z0: a[0], z1: a[1], y0: v.y0, y1: v.y0 + L };
+  const b = v.bx;
+  v.m.scale.set(b.x1 - b.x0, Math.max(0.01, L), b.z1 - b.z0);
+  v.m.position.set((b.x0 + b.x1) / 2, v.y0 + L / 2, (b.z0 + b.z1) / 2);
+}
+function makeCrow(cx, cy, cz, R, spd, ph) {
+  const g = new THREE.Group(); world.add(g);
+  block(-0.2, 0.2, -0.12, 0.12, -0.35, 0.35, 0x111111, 0, g);
+  const wl = block(-0.7, -0.2, 0, 0.04, -0.15, 0.15, 0x1b1b22, 0, g), wr = block(0.2, 0.7, 0, 0.04, -0.15, 0.15, 0x1b1b22, 0, g);
+  crows.push({ m: g, wl, wr, cx, cy, cz, R, spd, ph });
+}
+function updCrows() {
+  for (const c of crows) {
+    const a = c.ph + stageT * c.spd;
+    c.m.position.set(c.cx + Math.cos(a) * c.R, c.cy + Math.sin(stageT * 1.3 + c.ph) * 1.2, c.cz + Math.sin(a) * c.R);
+    c.m.rotation.y = -a;
+    const f = Math.sin(stageT * 14 + c.ph) * 0.7;
+    c.wl.rotation.z = f; c.wr.rotation.z = -f;
+  }
+}
+function landed(p, b) {
+  if (!b.plant) { burst(p.x, p.y, p.z, 0x9aa0a6, 8, 3, 0.5); return 'fizzle'; }
+  const d = [p.x - b.x0, b.x1 - p.x, p.y - b.y0, b.y1 - p.y, p.z - b.z0, b.z1 - p.z];
+  const idx = d.indexOf(Math.min(...d));
+  if (idx === 3) {
+    if (!roomFor(p.x, b.y1, p.z)) { burst(p.x, b.y1, p.z, 0x9aa0a6, 8, 3, 0.5); return 'fizzle'; }
+    makeTree(p.x, b.y1, p.z);
+    if (b.summit) stageWinT = 3.2;
+    burst(p.x, b.y1, p.z, 0x2f9e44, 16, 4, 0.7); shake = Math.max(shake, 0.12); hitstop = 0.05;
+    blip(330, 0.18, 'sine', 0.09, 2);
+    return 'sprout';
+  }
+  if (idx === 2) return 'fizzle';
+  if (idx < 2) makeVine('x', idx === 0 ? b.x0 : b.x1, idx === 0 ? -1 : 1, p.z, p.y);
+  else makeVine('z', idx === 4 ? b.z0 : b.z1, idx === 4 ? -1 : 1, p.x, p.y);
+  burst(p.x, p.y, p.z, 0x3ca55c, 10, 3, 0.6); blip(260, 0.12, 'triangle', 0.07, 1.6);
+  return 'vine';
+}
+
+// ---------- seeds
+function fireSeed() {
+  if (seeds <= 0 || throwCD > 0 || state !== 'play') return;
+  seeds--; throwCD = 0.3;
+  const cp = Math.cos(pitch);
+  const d = new THREE.Vector3(-Math.sin(yaw) * cp, -Math.sin(pitch), -Math.cos(yaw) * cp);
+  const m = new THREE.Mesh(BOX, mat(0xd9b26f)); m.scale.setScalar(0.22); world.add(m);
+  seedList.push({ p: new THREE.Vector3(player.x, player.y + 1.5, player.z).addScaledVector(d, 0.8), v: d.clone().multiplyScalar(THROW), m, life: 0 });
+  blip(520, 0.08, 'triangle', 0.05, 1.6);
+}
+function updSeeds(dt) {
+  for (let i = seedList.length - 1; i >= 0; i--) {
+    const s = seedList[i];
+    s.life += dt;
+    s.v.y -= SEED_G * dt; s.v.x += windNow * 2 * dt;
+    let fate = null;
+    for (const c of crows) {
+      if (c.m.position.distanceTo(s.p) < 1.4) {
+        fate = 'stolen'; burst(s.p.x, s.p.y, s.p.z, 0x111111, 12, 4); blip(180, 0.15, 'sawtooth', 0.07, 0.5);
+        shake = Math.max(shake, 0.15); break;
+      }
+    }
+    if (!fate && dt > 0) {
+      const n = Math.max(1, Math.ceil(s.v.length() * dt / 0.1)), h = dt / n;
+      for (let k = 0; k < n && !fate; k++) {
+        s.p.addScaledVector(s.v, h);
+        const hit = SOL.find(bb => s.p.x > bb.x0 && s.p.x < bb.x1 && s.p.y > bb.y0 && s.p.y < bb.y1 && s.p.z > bb.z0 && s.p.z < bb.z1);
+        if (hit) fate = landed(s.p, hit);
+      }
+    }
+    if (!fate && (s.life > 9 || s.p.y < -20)) fate = 'fizzle';
+    if (fate) { world.remove(s.m); seedList.splice(i, 1); } else s.m.position.copy(s.p);
+  }
+}
+
+// ---------- player
+function collide(ax, d) {
+  const p = player;
+  p[ax] += d;
+  for (const b of SOL) {
+    if (p.x + PR <= b.x0 || p.x - PR >= b.x1 || p.z + PR <= b.z0 || p.z - PR >= b.z1 || p.y >= b.y1 || p.y + PH <= b.y0) continue;
+    if (ax === 'x') { p.x = d > 0 ? b.x0 - PR : b.x1 + PR; p.vx = 0; }
+    else if (ax === 'z') { p.z = d > 0 ? b.z0 - PR : b.z1 + PR; p.vz = 0; }
+    else if (d > 0) { p.y = b.y0 - PH; p.vy = 0; }
+    else if (d < 0) { p.y = b.y1; p.vy = 0; p.ground = true; }
+  }
+}
+function die() {
+  deaths++; hitstop = 0.15; shake = 0.7;
+  burst(player.x, player.y + 1, player.z, 0xe63946, 30, 7, 0.9);
+  blip(150, 0.35, 'sawtooth', 0.1, 0.4);
+  buildStage(stageIdx, false);
+}
+function updPlayer(dt) {
+  const p = player;
+  const fwx = -Math.sin(yaw), fwz = -Math.cos(yaw), rx = Math.cos(yaw), rz = -Math.sin(yaw);
+  const ix = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0), iz = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
+  let mx = rx * ix + fwx * iz, mz = rz * ix + fwz * iz;
+  const ml = Math.hypot(mx, mz) || 1; mx /= ml; mz /= ml;
+  const k = 1 - Math.exp(-(p.ground ? 14 : 4) * dt);
+  p.vx += (mx * SPEED - p.vx) * k; p.vz += (mz * SPEED - p.vz) * k;
+  if (!p.ground) p.vx += windNow * 0.9 * dt;
+  p.jumpBlock = Math.max(0, p.jumpBlock - dt);
+  p.onVine = p.jumpBlock <= 0 && vines.some(v => aabb(p, v.bx));
+  if (jumpQ) {
+    jumpQ = false;
+    if (p.ground) { p.vy = JUMP; p.ground = false; blip(440, 0.08, 'square', 0.05, 1.5); }
+    else if (p.onVine) { p.vy = JUMP * 0.85; p.onVine = false; p.jumpBlock = 0.35; blip(520, 0.08, 'square', 0.05, 1.5); }
+  }
+  if (p.onVine) p.vy = keys.KeyW ? 3.6 : keys.KeyS ? -3.6 : 0; else p.vy -= G * dt;
+  p.ground = false;
+  collide('x', p.vx * dt); collide('z', p.vz * dt); collide('y', p.vy * dt);
+  if (p.y < -15) return die();
+  for (const h of hazards) if (aabb(p, h)) return die();
+  for (const f of fruits) {
+    if (!f.dead && Math.hypot(f.x - p.x, f.y - p.y - 0.9, f.z - p.z) < 1.1) {
+      f.dead = true; f.m.visible = false; seeds += 2; stageScore += 50;
+      burst(f.x, f.y, f.z, 0xffb703, 14, 5); blip(988, 0.12, 'triangle', 0.08, 1.2);
+    }
+  }
+  if (goal && aabb(p, goal)) return clearStage();
+  pm.position.set(p.x, p.y, p.z);
+  if (Math.hypot(p.vx, p.vz) > 0.5) pm.rotation.y = Math.atan2(p.vx, p.vz);
+}
+
+// ---------- stage flow
+function buildStage(i, card) {
+  const def = STAGES[i];
+  stageDef = def; stageIdx = i;
+  scene.remove(world); world = new THREE.Group(); scene.add(world);
+  statics = []; parts = []; trees = []; vines = []; seedList = []; fruits = []; hazards = []; crows = [];
+  goal = null; stageT = 0; stageScore = 0; noSeedT = 0; stageWinT = 0; throwCD = 0; seeds = def.seeds;
+  groundMesh = solid(-40, 40, -2, 0, -40, 40, def.ground);
+  def.build();
+  for (let k = 0; k < def.crows; k++) makeCrow(def.cc[0], def.cc[1], def.cc[2], def.cc[3], 0.45 + 0.1 * k, k * 2.1);
+  Object.assign(player, { x: def.start[0], y: def.start[1], z: def.start[2], vx: 0, vy: 0, vz: 0, ground: false, onVine: false, jumpBlock: 0 });
+  yaw = -Math.PI / 2; pitch = 0.1;
+  if (card) {
+    state = 'intro'; introT = 1.5;
+    const c = $('card'); c.textContent = `${i + 1} · ${def.name}`; c.classList.remove('hid');
+  } else state = 'play';
+}
+function clearStage() {
+  if (state !== 'play') return;
+  hitstop = 0.12; shake = 0.4;
+  burst(player.x, player.y + 1, player.z, 0xffd166, 30, 6, 0.9);
+  blip(660, 0.15, 'triangle', 0.1, 1.5); setTimeout(() => blip(990, 0.2, 'triangle', 0.1, 1.2), 120);
+  score += stageScore + 500 + seeds * 20; stageScore = 0;
+  if (stageIdx === STAGES.length - 1) { state = 'green'; greenT = 0; greenWait = 0; }
+  else { state = 'clear'; clearT = 1.2; }
+}
+function startCampaign() { total = 0; score = 0; deaths = 0; buildStage(0, true); }
+function fmt(t) { const m = Math.floor(t / 60), s = (t % 60).toFixed(1).padStart(4, '0'); return `${m}:${s}`; }
+function getBest() { try { const v = parseFloat(localStorage.getItem(BEST_KEY)); return isFinite(v) ? v : Infinity; } catch (e) { return Infinity; } }
+function setBest(t) { try { localStorage.setItem(BEST_KEY, String(t)); } catch (e) { /* storage unavailable */ } }
+function endGame() {
+  let best = getBest();
+  if (total < best) { best = total; setBest(total); }
+  showOv('THE WORLD IS GREEN', `Time ${fmt(total)} · Score ${score} · Best ${best === Infinity ? '--' : fmt(best)} · Deaths ${deaths}`, 'Play again', '');
+  state = 'ending';
+}
+function showOv(title, sub, btn, hint) {
+  $('ovT').textContent = title; $('ovS').textContent = sub; $('ovB').textContent = btn; $('ovH').textContent = hint;
+  $('ov').classList.remove('hid');
+}
+
+// ---------- per-frame systems
+function updWorld(dt) {
+  windNow = (stageDef.wind || 0) * Math.sin(stageT * 0.7);
+  for (const t of [...trees]) updTree(t, dt);
+  for (const v of vines) updVine(v, dt);
+  updCrows();
+  if (dt > 0 && Math.abs(windNow) > 0.8 && Math.random() < dt * 10) streak();
+  for (let i = puffs.length - 1; i >= 0; i--) {
+    const p = puffs[i];
+    p.life -= dt; p.v.y -= p.g * dt; p.m.position.addScaledVector(p.v, dt);
+    if (p.life <= 0) { scene.remove(p.m); puffs.splice(i, 1); }
+  }
+  throwCD = Math.max(0, throwCD - dt);
+  if (state === 'play') {
+    if (seeds === 0 && seedList.length === 0) { noSeedT += dt; if (noSeedT > 6) { seeds = 1; noSeedT = 0; } } else noSeedT = 0;
+    if (stageWinT > 0) { stageWinT -= dt; if (stageWinT <= 0) clearStage(); }
+  }
+}
+function updCam(raw) {
+  const cp = Math.cos(pitch), dx = -Math.sin(yaw) * cp, dy = -Math.sin(pitch), dz = -Math.cos(yaw) * cp;
+  const fo = { x: player.x, y: player.y + 1.4, z: player.z };
+  let dist = 1.2;
+  for (let d = 6.5; d >= 1.2; d -= 0.5) if (!inSolid(fo.x - dx * d, fo.y - dy * d, fo.z - dz * d)) { dist = d; break; }
+  shake *= Math.exp(-raw * 8);
+  const s = shake, r = () => (Math.random() - 0.5) * s;
+  camera.position.set(fo.x - dx * dist + r(), fo.y - dy * dist + r(), fo.z - dz * dist + r());
+  camera.lookAt(fo.x, fo.y, fo.z);
+}
+function hud() {
+  const show = state !== 'title' && state !== 'ending';
+  $('hL').textContent = show ? `Stage ${stageIdx + 1}/${STAGES.length} · ${stageDef.name} · Seeds ${seeds}` : '';
+  $('hR').textContent = show ? `${fmt(total)}   Score ${score + stageScore}` : '';
+}
+function update(raw) {
+  if (state === 'green') {
+    greenT = Math.min(1, greenT + raw / 2.5);
+    if (greenT >= 1) { greenWait += raw; if (greenWait > 2.5) endGame(); }
+  }
+  const live = state === 'play' || state === 'intro' || state === 'clear' || state === 'green';
+  let dt = live ? raw : 0;
+  if (hitstop > 0) { hitstop -= raw; dt = 0; }
+  if (state === 'intro') { introT -= raw; if (introT <= 0) { state = 'play'; $('card').classList.add('hid'); } }
+  if (state === 'clear') { clearT -= dt; if (clearT <= 0) buildStage(stageIdx + 1, true); }
+  if (state === 'play' || state === 'intro' || state === 'clear') total += dt;
+  if (state === 'play') stageT += dt;
+  if (state !== 'play') jumpQ = false;
+  updWorld(dt);
+  SOL = statics.concat(parts.filter(p => p.on));
+  if (state === 'play') updPlayer(dt);
+  if (live) updSeeds(dt);
+  updCam(raw);
+  pm.visible = state !== 'title' && state !== 'ending';
+  if (state === 'green' || state === 'ending') {
+    groundMesh.material.color.set(stageDef.ground).lerp(LIVING, greenT);
+    scene.background.copy(SKY).lerp(LEAF_SKY, greenT);
+    scene.fog.color.copy(scene.background);
+  }
+  hud();
+}
+
+// ---------- input and pointer lock
+const ov = $('ov');
+showOv('EVERGREEN', 'Evergreen Cemetery', 'Click to play', HINT);
+ov.addEventListener('click', () => {
+  blip(440, 0.06);
+  if (state === 'title' || state === 'ending') startCampaign();
+  else if (state === 'paused') state = pausedFrom;
+  ov.classList.add('hid');
+  const r = renderer.domElement.requestPointerLock();
+  if (r && r.catch) r.catch(() => {});
+});
+document.addEventListener('pointerlockchange', () => {
+  locked = document.pointerLockElement === renderer.domElement;
+  if (!locked && ['play', 'intro', 'clear'].includes(state)) {
+    pausedFrom = state; state = 'paused';
+    showOv('PAUSED', '', 'Click to play', HINT);
+  }
+});
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) jumpQ = true; }
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+document.addEventListener('mousemove', e => {
+  if (!locked) return;
+  yaw -= e.movementX * 0.0022;
+  pitch = Math.min(0.95, Math.max(-0.35, pitch + e.movementY * 0.0022));
+});
+document.addEventListener('mousedown', e => { if (e.button === 0 && state === 'play') fireSeed(); });
+
+// ---------- loop: rAF first, dt clamped, per-frame try/catch
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const raw = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  try {
+    update(raw);
+    renderer.render(scene, camera);
+  } catch (e) {
+    if (!frame.err) { frame.err = true; console.error(e); }
+  }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

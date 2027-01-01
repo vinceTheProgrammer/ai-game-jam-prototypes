@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Degree Duel</title>
+<style>
+body{margin:0;background:#15171c;color:#e6e6e6;font:16px system-ui,sans-serif;display:flex;flex-direction:column;align-items:center}
+#bar{display:flex;gap:16px;align-items:center;padding:12px 8px;flex-wrap:wrap;justify-content:center}
+button{background:#2b2f38;color:#eee;border:1px solid #555;padding:6px 12px;border-radius:6px;cursor:pointer;font:inherit}
+button:hover{background:#3a3f4a}
+canvas{background:#20232b;border-radius:10px;max-width:96vw;height:auto}
+#msg{min-height:24px;padding:8px;color:#aaa}
+</style></head><body>
+<div id="bar"><span id="s0"></span><span id="s1"></span><span id="turn"></span><button id="mode"></button><button id="restart">Restart</button></div>
+<canvas id="c" width="820" height="560"></canvas>
+<div id="msg"></div>
+<script>
+const C = document.getElementById('c'), g = C.getContext('2d');
+const W = C.width, H = C.height, PAD = 50;
+const COL = ['#4da3ff', '#ff8a3d'], NAMES = ['Blue', 'Orange'];
+const CIRCLE = 0, SQUARE = 1, TARGET = [2, 3], PTS = [1, 2];
+let nodes, edges, owner, nodeOwner, deg, scores, turn, ai = true, over, busy, hover, gen = 0;
+const $ = id => document.getElementById(id);
+const rand = (a, b) => a + Math.random() * (b - a);
+const cross = (a, b, c) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+// proper crossing only; edges sharing an endpoint never cross
+function segCross(e, f) {
+  const a = nodes[e.a], b = nodes[e.b], c = nodes[f.a], d = nodes[f.b];
+  return cross(a, b, c) * cross(a, b, d) < 0 && cross(c, d, a) * cross(c, d, b) < 0;
+}
+function segDist(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy)));
+  return Math.hypot(a.x + t * dx - p.x, a.y + t * dy - p.y);
+}
+// Places 7 circles + 7 squares; loosens the distance limit until every node has
+// enough candidate partners and there are enough candidates overall, so the
+// board always has legal moves at the start.
+function generate() {
+  for (let attempt = 0; ; attempt++) {
+    nodes = [];
+    for (let i = 0; i < 14; i++) {
+      let p, k = 0;
+      do { p = { x: rand(PAD, W - PAD), y: rand(PAD, H - PAD), t: i < 7 ? CIRCLE : SQUARE }; k++; }
+      while (k < 300 && nodes.some(q => Math.hypot(q.x - p.x, q.y - p.y) < 75));
+      nodes.push(p);
+    }
+    const limit = 180 + attempt * 12;
+    edges = [];
+    for (let i = 0; i < 14; i++) for (let j = 0; j < 14; j++)
+      if (nodes[i].t === CIRCLE && nodes[j].t === SQUARE &&
+          Math.hypot(nodes[i].x - nodes[j].x, nodes[i].y - nodes[j].y) <= limit)
+        edges.push({ a: i, b: j });
+    const cnt = nodes.map(() => 0);
+    for (const e of edges) { cnt[e.a]++; cnt[e.b]++; }
+    if (edges.length >= 12 && nodes.every((n, i) => cnt[i] >= TARGET[n.t])) return;
+  }
+}
+function legal(k) {
+  if (owner[k] >= 0) return false;
+  const e = edges[k];
+  if (deg[e.a] >= TARGET[nodes[e.a].t] || deg[e.b] >= TARGET[nodes[e.b].t]) return false;
+  for (let m = 0; m < edges.length; m++)
+    if (owner[m] >= 0 && segCross(e, edges[m])) return false;
+  return true;
+}
+function legalList() {
+  const r = [];
+  for (let k = 0; k < edges.length; k++) if (legal(k)) r.push(k);
+  return r;
+}
+// Returns true if the claim completed at least one node (=> extra turn).
+function claim(k, p) {
+  const e = edges[k];
+  owner[k] = p; deg[e.a]++; deg[e.b]++;
+  let got = false;
+  for (const i of [e.a, e.b]) {
+    if (nodeOwner[i] < 0 && deg[i] === TARGET[nodes[i].t]) {
+      nodeOwner[i] = p; scores[p] += PTS[nodes[i].t]; got = true;
+    }
+  }
+  return got;
+}
+function afterMove(k) {
+  const extra = claim(k, turn);
+  if (legalList().length === 0) over = true;
+  else if (!extra) turn = 1 - turn;
+  update();
+  maybeAI();
+}
+// Greedy: complete the most points; otherwise avoid leaving a node at target-1; random tiebreak.
+function aiPick() {
+  let best = -1, bestV = -Infinity;
+  for (const k of legalList()) {
+    const e = edges[k];
+    let v = 0;
+    for (const i of [e.a, e.b]) {
+      if (nodeOwner[i] >= 0) continue;
+      const after = deg[i] + 1, t = TARGET[nodes[i].t];
+      if (after === t) v += 10 * PTS[nodes[i].t];
+      else if (after === t - 1) v -= 5;
+    }
+    v += Math.random();
+    if (v > bestV) { bestV = v; best = k; }
+  }
+  return best;
+}
+function maybeAI() {
+  if (!ai || over || turn !== 1 || busy) return;
+  busy = true;
+  const my = gen;
+  setTimeout(() => {
+    if (my !== gen) return;
+    busy = false;
+    if (over || turn !== 1) { update(); return; }
+    const k = aiPick();
+    if (k < 0) { over = true; update(); return; }
+    afterMove(k);
+  }, 600);
+}
+function newGame() {
+  gen++;
+  generate();
+  owner = edges.map(() => -1);
+  nodeOwner = nodes.map(() => -1);
+  deg = nodes.map(() => 0);
+  scores = [0, 0]; turn = 0; over = false; busy = false; hover = -1;
+  update();
+  maybeAI();
+}
+function pickEdge(p) {
+  let best = -1, bd = 10;
+  for (const k of legalList()) {
+    const e = edges[k], d = segDist(p, nodes[e.a], nodes[e.b]);
+    if (d < bd) { bd = d; best = k; }
+  }
+  return best;
+}
+function draw() {
+  g.clearRect(0, 0, W, H);
+  const L = legalList(), isLegal = new Set(L);
+  const hl = isLegal.has(hover) ? hover : -1;
+  edges.forEach((e, k) => {
+    if (owner[k] >= 0) return;
+    g.beginPath(); g.moveTo(nodes[e.a].x, nodes[e.a].y); g.lineTo(nodes[e.b].x, nodes[e.b].y);
+    g.strokeStyle = k === hl ? '#ffffff' : isLegal.has(k) ? '#3d4350' : '#2a2d35';
+    g.lineWidth = k === hl ? 5 : 2; g.stroke();
+  });
+  edges.forEach((e, k) => {
+    if (owner[k] < 0) return;
+    g.beginPath(); g.moveTo(nodes[e.a].x, nodes[e.a].y); g.lineTo(nodes[e.b].x, nodes[e.b].y);
+    g.strokeStyle = COL[owner[k]]; g.lineWidth = 5; g.stroke();
+  });
+  nodes.forEach((n, i) => {
+    const sq = n.t === SQUARE, r = sq ? 17 : 15;
+    g.fillStyle = nodeOwner[i] >= 0 ? COL[nodeOwner[i]] : '#2a2e38';
+    g.strokeStyle = '#888'; g.lineWidth = 2;
+    g.beginPath();
+    if (sq) g.rect(n.x - r, n.y - r, 2 * r, 2 * r); else g.arc(n.x, n.y, r, 0, Math.PI * 2);
+    g.fill(); g.stroke();
+    g.fillStyle = '#fff'; g.font = 'bold 13px system-ui'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(deg[i] + '/' + TARGET[n.t], n.x, n.y);
+    g.fillStyle = '#9aa'; g.font = '12px system-ui'; g.textBaseline = 'top';
+    g.fillText('+' + PTS[n.t], n.x, n.y + r + 4);
+  });
+}
+function who(p) { return ai && p === 1 ? 'AI' : NAMES[p]; }
+function update() {
+  $('s0').textContent = `${NAMES[0]}: ${scores[0]}`;
+  $('s1').textContent = `${NAMES[1]}${ai ? ' (AI)' : ''}: ${scores[1]}`;
+  $('mode').textContent = ai ? 'Mode: vs AI' : 'Mode: 2 players';
+  if (over) {
+    $('turn').textContent = 'Game over';
+    $('msg').textContent = scores[0] === scores[1] ? 'Draw!' : `${who(scores[0] > scores[1] ? 0 : 1)} wins!`;
+  } else {
+    $('turn').textContent = `${who(turn)}'s turn`;
+    $('msg').textContent = `Legal edges left: ${legalList().length}` + (ai && turn === 1 ? ' - AI thinking...' : '');
+  }
+  draw();
+}
+// Render loop doubles as a watchdog: ends the game if no legal moves remain and
+// restarts AI scheduling if it ever went idle.
+function frame() {
+  if (!over && legalList().length === 0) { over = true; update(); }
+  if (!over && ai && turn === 1 && !busy) maybeAI();
+  draw();
+  requestAnimationFrame(frame);
+}
+function mp(e) {
+  const r = C.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+C.addEventListener('mousemove', e => { hover = pickEdge(mp(e)); C.style.cursor = hover >= 0 ? 'pointer' : 'default'; });
+C.addEventListener('mouseleave', () => { hover = -1; });
+C.addEventListener('click', e => {
+  if (over || busy || (ai && turn === 1)) return;
+  const k = pickEdge(mp(e));
+  if (k >= 0) afterMove(k);
+});
+$('restart').onclick = newGame;
+$('mode').onclick = () => { ai = !ai; newGame(); };
+newGame();
+requestAnimationFrame(frame);
+</script>
+</body></html>

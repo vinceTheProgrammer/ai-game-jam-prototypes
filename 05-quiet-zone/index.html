@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quiet Zone - Yebes Observatory RT40m</title>
+<style>
+  body { margin: 0; background: #05070d; color: #cfe; font: 14px monospace; display: flex; flex-direction: column; align-items: center; }
+  #bar { width: 960px; display: flex; justify-content: space-between; align-items: center; padding: 8px 0; }
+  canvas { background: #0a0f1a; border: 1px solid #234; cursor: crosshair; }
+  button { background: #123; color: #cfe; border: 1px solid #3a6; padding: 6px 12px; font: inherit; cursor: pointer; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  #msg { height: 20px; margin-top: 6px; color: #fc6; }
+</style>
+</head>
+<body>
+<div id="bar"><span id="info"></span><button id="btn">Start wave 1</button></div>
+<canvas id="c" width="960" height="600"></canvas>
+<div id="msg">1/2/3 select tower - click to place - right-click to sell - Esc deselect - Space starts wave</div>
+<script>
+'use strict';
+const W = 960, H = 600, CS = 40;
+const START_CREDITS = 220; // must be >= 2 x most expensive tower (2 x 100)
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const btn = document.getElementById('btn'), info = document.getElementById('info'), msgEl = document.getElementById('msg');
+
+const DISH = { x: 870, y: 300, r: 50, quiet: 200 };
+const PTS = [[-30, 90], [180, 90], [180, 230], [400, 230], [400, 450], [620, 450], [620, 130], [740, 130], [740, 300], [820, 300]];
+const TOW = {
+  1: { name: 'Absorber',       cost: 50,  noise: 1, range: 120, col: '#66ccff' },
+  2: { name: 'Jammer-catcher', cost: 80,  noise: 3, range: 130, col: '#ff9966' },
+  3: { name: 'Faraday cage',   cost: 100, noise: 0, range: 90,  col: '#99ff66' }
+};
+const BLOB = {
+  phone:  { shape: 'c', spd: 40, hp: 1,   col: '#ff5fa2' },
+  drone:  { shape: 't', spd: 70, hp: 0.6, col: '#ffd35c' },
+  micro:  { shape: 's', spd: 28, hp: 2,   col: '#b98cff' }
+};
+
+if (START_CREDITS < 2 * Math.max(...Object.values(TOW).map(t => t.cost))) throw new Error('Starting credits too low');
+
+// Path geometry
+const segs = [];
+let PLEN = 0;
+for (let i = 0; i < PTS.length - 1; i++) {
+  const a = PTS[i], b = PTS[i + 1], L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+  segs.push({ a, b, L, s: PLEN });
+  PLEN += L;
+}
+function posAt(s) {
+  s = Math.max(0, Math.min(PLEN, s));
+  for (const g of segs) {
+    if (s <= g.s + g.L) {
+      const t = (s - g.s) / g.L;
+      return [g.a[0] + (g.b[0] - g.a[0]) * t, g.a[1] + (g.b[1] - g.a[1]) * t];
+    }
+  }
+  return PTS[PTS.length - 1];
+}
+function distSeg(px, py, a, b) {
+  const dx = b[0] - a[0], dy = b[1] - a[1];
+  const L2 = dx * dx + dy * dy || 1;
+  const t = Math.max(0, Math.min(1, ((px - a[0]) * dx + (py - a[1]) * dy) / L2));
+  return Math.hypot(px - a[0] - t * dx, py - a[1] - t * dy);
+}
+function onPath(x, y) { return segs.some(g => distSeg(x, y, g.a, g.b) < 28); }
+
+// State
+let S, mouse = null;
+function reset() {
+  S = { credits: START_CREDITS, signal: 0, waveSignal: 0, wave: 0, state: 'build',
+        blobs: [], towers: [], sel: 1, queue: [], qi: 0, clock: 0, msg: '', msgT: 0 };
+}
+function flash(m) { S.msg = m; S.msgT = 2.5; }
+
+function makeWave(n) {
+  const q = [], count = 6 + 2 * n, gap = Math.max(0.35, 1.2 - 0.07 * n);
+  for (let i = 0; i < count; i++) {
+    let type = 'phone';
+    if (n >= 3 && i % 3 === 2) type = 'micro';
+    else if (n >= 2 && i % 4 === 1) type = 'drone';
+    q.push({ t: i * gap, type });
+  }
+  return q;
+}
+function startWave() {
+  S.wave++; S.state = 'wave'; S.queue = makeWave(S.wave); S.qi = 0; S.clock = 0; S.waveSignal = 0;
+}
+function spawn(type) {
+  const hp = (8 + 3 * S.wave) * BLOB[type].hp, p = posAt(0);
+  S.blobs.push({ type, s: 0, x: p[0], y: p[1], hp, maxhp: hp, slow: 1, dead: false });
+}
+function placeErr(c, r, k) {
+  const x = c * CS + CS / 2, y = r * CS + CS / 2;
+  if (Math.hypot(x - DISH.x, y - DISH.y) < DISH.r + 25) return 'Too close to the dish';
+  if (onPath(x, y)) return 'Cannot build on the interference path';
+  if (S.towers.some(t => t.c === c && t.r === r)) return 'Cell occupied';
+  if (S.credits < TOW[k].cost) return 'Not enough credits';
+  return null;
+}
+
+// Simulation
+function update(dt) {
+  if (S.state === 'wave') {
+    S.clock += dt;
+    while (S.qi < S.queue.length && S.queue[S.qi].t <= S.clock) spawn(S.queue[S.qi++].type);
+  }
+
+  // Signal: base gain minus towers' noise inside the quiet radius
+  let noise = 0;
+  for (const t of S.towers) if (Math.hypot(t.x - DISH.x, t.y - DISH.y) <= DISH.quiet) noise += TOW[t.k].noise;
+  const gain = Math.max(0, 6 - noise) * dt;
+  S.signal += gain; S.waveSignal += gain;
+
+  // Towers
+  for (const b of S.blobs) b.slow = 1;
+  for (const t of S.towers) {
+    const T = TOW[t.k];
+    if (t.k === 1) {
+      for (const b of S.blobs) if (Math.hypot(b.x - t.x, b.y - t.y) <= T.range) b.slow = Math.min(b.slow, 0.5);
+    } else if (t.k === 2) {
+      let best = null, bd = Infinity;
+      for (const b of S.blobs) {
+        const d = Math.hypot(b.x - t.x, b.y - t.y);
+        if (d <= T.range && d < bd) { bd = d; best = b; }
+      }
+      if (best) best.hp -= 25 * dt;
+    } else if (t.k === 3 && t.used < 1) {
+      for (const b of S.blobs) {
+        if (Math.hypot(b.x - t.x, b.y - t.y) <= T.range) {
+          b.dead = true; t.used++; t.dead = true; break; // blocks one blob, then breaks
+        }
+      }
+    }
+  }
+
+  // Blobs move, arrive, or die
+  for (const b of S.blobs) {
+    if (b.dead) continue;
+    b.s += BLOB[b.type].spd * b.slow * dt;
+    if (b.s >= PLEN) {
+      b.dead = true;
+      S.signal = Math.max(0, S.signal - 0.2 * S.waveSignal);
+    } else if (b.hp <= 0) {
+      b.dead = true;
+      S.credits += 5 + S.wave;
+    }
+    const p = posAt(b.s); b.x = p[0]; b.y = p[1];
+  }
+  S.blobs = S.blobs.filter(b => !b.dead);
+  S.towers = S.towers.filter(t => !t.dead);
+
+  if (S.state === 'wave' && S.qi >= S.queue.length && S.blobs.length === 0) {
+    S.state = S.wave >= 10 ? 'over' : 'build';
+  }
+}
+
+// Rendering
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#16202e';
+  for (let c = 0; c < W / CS; c++) for (let r = 0; r < H / CS; r++) ctx.fillRect(c * CS + CS / 2 - 1, r * CS + CS / 2 - 1, 2, 2);
+
+  ctx.strokeStyle = '#2a4a6a'; ctx.setLineDash([6, 6]);
+  ctx.beginPath(); ctx.arc(DISH.x, DISH.y, DISH.quiet, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = '#1b2a3d'; ctx.lineWidth = 56;
+  ctx.beginPath(); PTS.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.stroke();
+  ctx.strokeStyle = '#2f4d6b'; ctx.lineWidth = 2; ctx.setLineDash([4, 6]); ctx.stroke(); ctx.setLineDash([]);
+
+  ctx.fillStyle = '#223344'; ctx.strokeStyle = '#7ab'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(DISH.x, DISH.y, DISH.r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.arc(DISH.x, DISH.y, DISH.r * 0.5, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = '#7ab'; ctx.font = '12px monospace'; ctx.fillText('RT40m', DISH.x - 22, DISH.y + DISH.r + 16);
+
+  if (mouse && S.sel) {
+    const c = Math.floor(mouse.x / CS), r = Math.floor(mouse.y / CS);
+    const x = c * CS + CS / 2, y = r * CS + CS / 2, T = TOW[S.sel], bad = !!placeErr(c, r, S.sel);
+    ctx.strokeStyle = bad ? '#ff5555' : T.col; ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.arc(x, y, T.range, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+  }
+
+  for (const t of S.towers) {
+    const T = TOW[t.k];
+    ctx.strokeStyle = T.col + '33'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(t.x, t.y, T.range, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = T.col; ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.arc(t.x, t.y, 10 + T.noise * 8, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = T.col; ctx.fillRect(t.x - 10, t.y - 10, 20, 20);
+    ctx.fillStyle = '#000'; ctx.font = 'bold 12px monospace'; ctx.fillText(t.k, t.x - 4, t.y + 4);
+  }
+
+  for (const b of S.blobs) {
+    const B = BLOB[b.type];
+    ctx.fillStyle = B.col; ctx.beginPath();
+    if (B.shape === 'c') ctx.arc(b.x, b.y, 11, 0, Math.PI * 2);
+    else if (B.shape === 's') ctx.rect(b.x - 10, b.y - 10, 20, 20);
+    else { ctx.moveTo(b.x, b.y - 12); ctx.lineTo(b.x + 11, b.y + 9); ctx.lineTo(b.x - 11, b.y + 9); ctx.closePath(); }
+    ctx.fill();
+    ctx.fillStyle = '#000'; ctx.fillRect(b.x - 12, b.y - 20, 24, 3);
+    ctx.fillStyle = '#6f6'; ctx.fillRect(b.x - 12, b.y - 20, 24 * Math.max(0, b.hp / b.maxhp), 3);
+  }
+
+  if (S.state === 'over') {
+    ctx.fillStyle = 'rgba(0,0,0,0.7)'; ctx.fillRect(W / 2 - 200, H / 2 - 50, 400, 100);
+    ctx.fillStyle = '#cfe'; ctx.font = '20px monospace'; ctx.textAlign = 'center';
+    ctx.fillText('All 10 waves survived', W / 2, H / 2 - 10);
+    ctx.fillText('Final signal: ' + Math.floor(S.signal), W / 2, H / 2 + 22);
+    ctx.textAlign = 'left';
+  }
+}
+
+function refreshUI() {
+  const sel = S.sel ? TOW[S.sel] : null;
+  info.textContent = 'Credits ' + Math.floor(S.credits) + '  |  Signal ' + Math.floor(S.signal) +
+    '  |  Wave ' + S.wave + '/10  |  Selected: ' + (sel ? sel.name + ' (' + sel.cost + ')' : 'none');
+  if (S.state === 'build') { btn.textContent = 'Start wave ' + (S.wave + 1); btn.disabled = false; }
+  else if (S.state === 'wave') { btn.textContent = 'Wave ' + S.wave + ' in progress'; btn.disabled = true; }
+  else { btn.textContent = 'Restart'; btn.disabled = false; }
+  msgEl.textContent = S.msgT > 0 ? S.msg : '1/2/3 select tower - click to place - right-click to sell - Esc deselect - Space starts wave';
+}
+
+// Input
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+cv.addEventListener('mousemove', e => { mouse = pos(e); });
+cv.addEventListener('mouseleave', () => { mouse = null; });
+cv.addEventListener('click', e => {
+  const p = pos(e), c = Math.floor(p.x / CS), r = Math.floor(p.y / CS);
+  if (!S.sel) return flash('Select a tower with 1/2/3 first');
+  const err = placeErr(c, r, S.sel);
+  if (err) return flash(err);
+  const T = TOW[S.sel];
+  S.credits -= T.cost;
+  S.towers.push({ k: S.sel, x: c * CS + CS / 2, y: r * CS + CS / 2, c, r, cd: 0, used: 0, dead: false });
+});
+cv.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  const p = pos(e);
+  const t = S.towers.find(t => Math.hypot(t.x - p.x, t.y - p.y) <= CS / 2);
+  if (t) {
+    S.credits += Math.floor(TOW[t.k].cost * 0.6);
+    S.towers.splice(S.towers.indexOf(t), 1);
+    flash('Sold for 60% refund');
+  }
+});
+btn.addEventListener('click', () => {
+  if (S.state === 'build') startWave();
+  else if (S.state === 'over') reset();
+});
+window.addEventListener('keydown', e => {
+  if (e.key === '1' || e.key === '2' || e.key === '3') S.sel = +e.key;
+  else if (e.key === 'Escape') S.sel = 0;
+  else if (e.key === ' ') { e.preventDefault(); btn.click(); }
+});
+
+// Loop: rAF always rescheduled, even if a frame throws
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, Math.max(0, (now - last) / 1000 || 0));
+  last = now;
+  try {
+    if (S.state !== 'over') update(dt);
+    S.msgT = Math.max(0, S.msgT - dt);
+    draw();
+    refreshUI();
+  } catch (err) {
+    console.error(err);
+  }
+  requestAnimationFrame(frame);
+}
+
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

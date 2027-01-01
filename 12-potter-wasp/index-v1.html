@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Potter Wasp</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#a8d8b0;font-family:monospace;color:#fff;user-select:none}
+canvas{display:block}
+.hud{position:fixed;pointer-events:none;text-shadow:0 2px 0 #000;font-size:16px}
+#hearts{left:12px;top:10px;font-size:26px;color:#ff5a6a}
+#tr{right:12px;top:10px;text-align:right;line-height:1.5}
+#bossbar{left:50%;top:12px;transform:translateX(-50%);width:min(520px,70vw);height:16px;background:#0009;border:2px solid #fff8}
+#bossfill{height:100%;width:100%;background:linear-gradient(#ff7a5a,#c22)}
+#bosslbl{left:50%;top:34px;transform:translateX(-50%);font-size:13px}
+#cd{left:12px;bottom:44px;width:120px;height:8px;background:#0009;border:1px solid #fff8}#cdfill{height:100%;width:100%;background:#ffd23a}
+#hint{left:0;right:0;bottom:12px;text-align:center;font-size:15px;white-space:nowrap}
+#end{position:fixed;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;background:#000a;text-align:center;font-size:18px;cursor:pointer;line-height:1.6}#end h1{font-size:52px;margin:0 0 8px}
+.pop{position:fixed;pointer-events:none;font-weight:bold;font-size:18px;text-shadow:0 2px 0 #000;white-space:nowrap;transform:translate(-50%,-50%)}
+#err{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:#300;padding:30px;text-align:center}
+</style>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.185.0/build/three.module.js"}}</script>
+</head>
+<body>
+<div id="hearts" class="hud"></div>
+<div id="tr" class="hud"><div id="time">00:00</div><div id="score">Score 0</div><div id="best">Best 0</div></div>
+<div id="bossbar" class="hud"><div id="bossfill"></div></div><div id="bosslbl" class="hud">GIANT SPIDER</div>
+<div id="cd" class="hud"><div id="cdfill"></div></div>
+<div id="hint" class="hud">WASD fly · SPACE/SHIFT up/down · drag mouse to aim · CLICK dash-sting the glowing abdomen</div>
+<div id="end"><h1 id="endT"></h1><div id="endS"></div><div style="margin-top:14px;opacity:.8">R or click to restart</div></div>
+<div id="err"></div>
+<script type="module">
+const $ = id => document.getElementById(id);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const rnd = (a, b) => a + Math.random() * (b - a);
+const angLerp = (a, b, k) => a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * k;
+const fmt = s => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const BEST_KEY = 'potter_wasp_best';
+const bestGet = () => { try { return +localStorage.getItem(BEST_KEY) || 0; } catch (e) { return 0; } };
+const bestSet = v => { try { localStorage.setItem(BEST_KEY, String(v)); } catch (e) {} };
+let actx = null;
+function blip(f, d = .08, type = 'square', vol = .05, slide = 0) {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    const t = actx.currentTime, o = actx.createOscillator(), g = actx.createGain();
+    o.type = type; o.frequency.setValueAtTime(f, t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, f + slide), t + d);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(.0001, t + d);
+    o.connect(g).connect(actx.destination); o.start(t); o.stop(t + d + .02);
+  } catch (e) {}
+}
+function showErr(msg) { const e = $('err'); e.textContent = msg; e.style.display = 'flex'; }
+
+async function main() {
+  let T;
+  try { T = await import('three'); }
+  catch (e) { showErr('Could not load three.js from unpkg (internet needed). Reload to retry. ' + e.message); return; }
+
+  const V = (x = 0, y = 0, z = 0) => new T.Vector3(x, y, z);
+  const mat = (color, extra = {}) => new T.MeshLambertMaterial({ color, ...extra });
+  const HUB = V(0, 6.5, 0), POST_R = 22, POST_Y = 10.5, UP = V(0, 1, 0);
+
+  // ---------- renderer / scene ----------
+  const renderer = new T.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.setSize(innerWidth, innerHeight);
+  document.body.appendChild(renderer.domElement);
+  const scene = new T.Scene(), BG = 0xa8d8b0;
+  scene.background = new T.Color(BG); scene.fog = new T.Fog(BG, 40, 95);
+  const cam = new T.PerspectiveCamera(62, innerWidth / innerHeight, .1, 200);
+  scene.add(new T.AmbientLight(0xffffff, .65)); const sun = new T.DirectionalLight(0xfff1d6, 1.1); sun.position.set(12, 30, 10); scene.add(sun);
+  const add = (geo, m, x = 0, y = 0, z = 0) => { const o = new T.Mesh(geo, m); o.position.set(x, y, z); scene.add(o); return o; };
+
+  const ground = add(new T.CircleGeometry(34, 56), mat(0x4f8a3c)); ground.rotation.x = -Math.PI / 2;
+  const bushMats = [0x2f6b2a, 0x3c7d34, 0x2a5e33].map(c => mat(c));
+  for (let i = 0; i < 26; i++) {
+    const a = i / 26 * Math.PI * 2, d = rnd(27, 33), s = rnd(1.5, 3.5);
+    add(new T.SphereGeometry(1, 8, 6), bushMats[i % 3], Math.cos(a) * d, s * .5, Math.sin(a) * d).scale.setScalar(s);
+  }
+
+  // ---------- web: 6 anchor posts, 6 cuttable spokes, decorative rings ----------
+  const strandMesh = (a, b, r, m) => {
+    const o = new T.Mesh(new T.CylinderGeometry(r, r, a.distanceTo(b), 5), m);
+    o.position.copy(a).add(b).multiplyScalar(.5);
+    o.quaternion.setFromUnitVectors(UP, b.clone().sub(a).normalize());
+    scene.add(o); return o;
+  };
+  const spokes = [];
+  for (let i = 0; i < 6; i++) {
+    const a = i * Math.PI / 3, p = V(Math.cos(a) * POST_R, POST_Y, Math.sin(a) * POST_R);
+    add(new T.CylinderGeometry(.45, .6, POST_Y, 7), mat(0x6b4a2b), p.x, POST_Y / 2, p.z);
+    add(new T.SphereGeometry(.7, 8, 6), mat(0xb08a52), p.x, POST_Y, p.z);
+    const mesh = strandMesh(p, HUB, .09, new T.MeshBasicMaterial({ color: 0xf4f4ff, transparent: true, opacity: .85 }));
+    spokes.push({ p, mesh, cut: false });
+  }
+  const ringMat = new T.MeshBasicMaterial({ color: 0xeef2ff, transparent: true, opacity: .35 });
+  for (const f of [.4, .7]) for (let i = 0; i < 6; i++) strandMesh(V().lerpVectors(HUB, spokes[i].p, f), V().lerpVectors(HUB, spokes[(i + 1) % 6].p, f), .05, ringMat);
+
+  // ---------- giant spider ----------
+  const spider = new T.Group(); scene.add(spider);
+  const bodyMat = mat(0x2d2236, { emissive: 0xff2a00, emissiveIntensity: 0 });
+  const abdMat = mat(0x6a2f93, { emissive: 0xffc83a, emissiveIntensity: 0 });
+  const part = (geo, m, x, y, z, sx = 1, sy = 1, sz = 1) => {
+    const o = new T.Mesh(geo, m); o.position.set(x, y, z); o.scale.set(sx, sy, sz); spider.add(o); return o;
+  };
+  part(new T.SphereGeometry(1.3, 14, 10), bodyMat, 0, 0, 1.8);
+  part(new T.SphereGeometry(2.4, 16, 12), abdMat, 0, .3, -2.6, 1, .95, 1.2);
+  const eyeMat = mat(0xff3344); part(new T.SphereGeometry(.25, 6, 5), eyeMat, -.55, .4, 3); part(new T.SphereGeometry(.25, 6, 5), eyeMat, .55, .4, 3);
+  const legs = [];
+  for (const a of [.5, 1, 1.6, 2.2]) for (const sg of [1, -1]) {
+    const g = new T.Group(); g.rotation.order = 'YXZ'; g.rotation.y = sg * a;
+    const bar = new T.Mesh(new T.BoxGeometry(.3, .3, 4.6), bodyMat); bar.position.z = 2.3;
+    g.add(bar); spider.add(g); legs.push(g);
+  }
+
+  // telegraph markers
+  const markerMat = new T.MeshBasicMaterial({ color: 0xff3b2e, transparent: true, opacity: .35, depthWrite: false });
+  const sweepShape = new T.Shape(); sweepShape.moveTo(0, 0); sweepShape.lineTo(7.5, 0); sweepShape.absarc(0, 0, 7.5, 0, Math.PI, false);
+  const sweepWrap = new T.Group();
+  const sweepM = new T.Mesh(new T.ShapeGeometry(sweepShape, 24), markerMat); sweepM.rotation.x = -Math.PI / 2;
+  sweepWrap.add(sweepM); sweepWrap.visible = false; scene.add(sweepWrap);
+  const spitMarker = new T.Mesh(new T.CircleGeometry(3.2, 24), markerMat);
+  spitMarker.rotation.x = -Math.PI / 2; spitMarker.visible = false; scene.add(spitMarker);
+  const blob = { m: add(new T.SphereGeometry(.7, 10, 8), new T.MeshBasicMaterial({ color: 0xf6fbff, transparent: true, opacity: .9 })), active: false, u: 0, from: V(), to: V() };
+  blob.m.visible = false;
+
+  // ---------- player wasp ----------
+  const wasp = new T.Group(); scene.add(wasp);
+  const wpart = (geo, m, x, y, z, rx = 0) => { const o = new T.Mesh(geo, m); o.position.set(x, y, z); o.rotation.x = rx; wasp.add(o); return o; };
+  wpart(new T.SphereGeometry(.6, 12, 10), mat(0xffc82e), 0, 0, 0).scale.set(1, 1, 1.9);
+  const black = mat(0x1a1a1a);  wpart(new T.TorusGeometry(.6, .1, 6, 16), black, 0, 0, -.3); wpart(new T.TorusGeometry(.6, .1, 6, 16), black, 0, 0, .35);
+  wpart(new T.SphereGeometry(.35, 8, 6), black, 0, 0, 1.2); wpart(new T.ConeGeometry(.12, .6, 6), black, 0, 0, 1.75, Math.PI / 2);
+  const wingMat = new T.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: .55 });
+  const wings = [-1, 1].map(s => {
+    const pv = new T.Group(); pv.position.set(s * .3, .45, -.1);
+    const w = new T.Mesh(new T.BoxGeometry(1.5, .03, .6), wingMat); w.position.x = s * .75;
+    pv.add(w); wasp.add(pv); return { pv, s };
+  });
+
+  // ---------- state ----------
+  const player = { pos: V(), vel: V(), hp: 5, inv: 0, dashT: 0, dashCd: 0, slowT: 0, hit: { boss: false } };
+  const boss = { pos: V(), yaw: 0, hp: 300, max: 300, phase: 1, state: 'intro', t: 0, dur: 0, kind: '', exposed: false,
+    lunge: null, from: V(), dirL: V(), reach: 0, lungeHit: false, target: V(), time: 0, lift: 0 };
+  const gs = { over: false, won: false, endT: 0, time: 0, score: 0, cuts: 0, kills: 0 };
+  const keys = {}, parts = [], pops = [], spiderlings = [], camBase = V();
+  let camYaw = Math.PI, dragging = false, shake = 0, hitStop = 0, realT = 0, spawnT = 0, best = bestGet();
+
+  const segDist = (p, a, b) => {
+    const ab = b.clone().sub(a);
+    const t = clamp(p.clone().sub(a).dot(ab) / ab.lengthSq(), 0, 1);
+    return p.distanceTo(a.clone().addScaledVector(ab, t));
+  };
+  const weakPos = () => V(boss.pos.x - Math.sin(boss.yaw) * 2.6, boss.pos.y + .3, boss.pos.z - Math.cos(boss.yaw) * 2.6);
+
+  const pGeo = new T.BoxGeometry(.22, .22, .22), partMats = {};
+  function burst(pos, color, n = 14, sp = 10) {
+    const m = partMats[color] || (partMats[color] = new T.MeshBasicMaterial({ color }));
+    for (let i = 0; i < n; i++) {
+      const o = new T.Mesh(pGeo, m); o.position.copy(pos); scene.add(o);
+      parts.push({ o, v: V(rnd(-1, 1), rnd(-.3, 1), rnd(-1, 1)).normalize().multiplyScalar(rnd(.4, 1) * sp), life: rnd(.35, .7) });
+    }
+    while (parts.length > 220) scene.remove(parts.shift().o);
+  }
+  function pop(pos, text, color = '#fff', big = false) {
+    const el = document.createElement('div');
+    el.className = 'pop'; el.textContent = text; el.style.color = color; el.style.fontSize = big ? '30px' : '18px';
+    document.body.appendChild(el);
+    pops.push({ el, pos: pos.clone(), t: 0 });
+    if (pops.length > 40) pops.shift().el.remove();
+  }
+  const impact = (s, stop) => { shake = Math.max(shake, s); hitStop = Math.max(hitStop, stop); };
+
+  const slGeo = new T.SphereGeometry(.5, 8, 6), slMat = mat(0x1e1a24);
+  function spawnSpiderling() {
+    if (spiderlings.length >= 6) return;
+    const m = add(slGeo, slMat);
+    m.position.copy(boss.pos).add(V(rnd(-4, 4), rnd(-1, 1), rnd(-4, 4)));
+    spiderlings.push({ m, life: 14 });
+  }
+
+  function endGame(won) {
+    if (gs.over) return;
+    gs.over = true; gs.won = won; gs.endT = 0;
+    if (won) gs.score += 300;
+    best = Math.max(best, gs.score); bestSet(best);
+    $('endT').textContent = won ? 'SPIDER DOWN!' : 'STUNG';
+    $('endS').textContent = `${won ? 'Cleared' : 'Survived'} in ${fmt(gs.time)} · Score ${gs.score} · Best ${best}`;
+    $('end').style.display = 'flex';
+    blip(won ? 660 : 110, .5, 'triangle', .12, won ? 300 : -60);
+  }
+  function hitPlayer() {
+    if (player.inv > 0 || gs.over) return;
+    player.hp--; player.inv = 1.2; impact(.7, .05);
+    pop(player.pos.clone().add(V(0, 1, 0)), '-1 HEART', '#ff6b7a', true);
+    burst(player.pos, 0xff4455, 18, 9); blip(160, .3, 'sawtooth', .12, -100);
+    if (player.hp <= 0) endGame(false);
+  }
+  function hurtBoss(n, big) {
+    boss.hp = Math.max(0, boss.hp - n);
+    const wk = weakPos();
+    pop(wk.clone().add(V(0, 1.5, 0)), '-' + n, big ? '#ffd23a' : '#dddddd', big);
+    burst(wk, big ? 0xffd23a : 0xeeeeee, big ? 30 : 8, big ? 14 : 6);
+    blip(big ? 220 : 520, big ? .25 : .05, 'sawtooth', .08, big ? -160 : -200);
+    if (big) impact(1, .055);
+    if (boss.hp <= 0) { endGame(true); return; }
+    if (boss.phase === 1 && boss.hp <= boss.max / 2) {
+      boss.phase = 2;
+      pop(boss.pos.clone().add(V(0, 4, 0)), 'PHASE 2', '#ff6a3d', true);
+      impact(1, .06); blip(120, .6, 'sawtooth', .1, -60);
+      for (let i = 0; i < 3; i++) spawnSpiderling();
+      spawnT = 9;
+    }
+  }
+  function cutSpoke(s) {
+    s.cut = true; s.mesh.visible = false; gs.cuts++; gs.score += 50;
+    const mid = V().lerpVectors(s.p, HUB, .5);
+    burst(mid, 0xf4f4ff, 18, 10); pop(mid, 'CUT! +50', '#9fe8ff', true);
+    impact(.4, .045); blip(880, .18, 'triangle', .08, -500);
+  }
+  function repairOne() {
+    const s = spokes.find(x => x.cut); if (!s) return;
+    s.cut = false; s.mesh.visible = true; s.mesh.material.color.set(0xf4f4ff);
+    pop(HUB.clone().add(V(0, 3, 0)), 'REPAIRED', '#ffffff');
+  }
+
+  function checkSting() {
+    const p = player.pos;
+    if (!player.hit.boss) {
+      if (p.distanceTo(weakPos()) < 3) { player.hit.boss = true; hurtBoss(boss.exposed ? 40 : 3, boss.exposed); }
+      else if (p.distanceTo(boss.pos) < 3.4) { player.hit.boss = true; hurtBoss(3, false); }
+    }
+    for (let i = spiderlings.length - 1; i >= 0; i--) {
+      const s = spiderlings[i];
+      if (s.m.position.distanceTo(p) < 1.4) {
+        const q = s.m.position.clone();
+        scene.remove(s.m); spiderlings.splice(i, 1);
+        gs.kills++; gs.score += 30;
+        burst(q, 0x6b5a7a, 12, 9); pop(q, 'SQUASH +30', '#ffe2a0'); blip(980, .1, 'square', .07, -400);
+      }
+    }
+    for (const s of spokes) if (!s.cut && segDist(p, HUB, s.p) < 1.4) cutSpoke(s);
+  }
+
+  function go(st, t, kind = '') {
+    boss.state = st; boss.dur = t / (boss.phase === 2 ? 1.35 : 1); boss.t = boss.dur; boss.kind = kind;
+  }
+  function beginTele(k) {
+    boss.target.copy(player.pos);
+    if (k === 'lunge') {
+      // strand whose post lines up best with the player
+      const px = player.pos.x - HUB.x, pz = player.pos.z - HUB.z, pl = Math.hypot(px, pz) || 1;
+      let pick = null, bd = -2;
+      for (const s of spokes) {
+        if (s.cut) continue;
+        const sx = s.p.x - HUB.x, sz = s.p.z - HUB.z, d = (sx * px + sz * pz) / (Math.hypot(sx, sz) * pl);
+        if (d > bd) { bd = d; pick = s; }
+      }
+      boss.lunge = pick; pick.mesh.material.color.set(0xff3030);
+    } else if (k === 'spit') {
+      spitMarker.position.set(boss.target.x, .08, boss.target.z); spitMarker.visible = true;
+    } else sweepWrap.visible = true;
+    go('tele', .8, k);
+  }
+
+  function bossTick(dt) {
+    boss.t -= dt; boss.time += dt; boss.exposed = false;
+    const intact = spokes.filter(s => !s.cut), cutN = 6 - intact.length;
+    let px = 0, pz = 0;
+    for (const s of intact) { px += s.p.x; pz += s.p.z; }
+    const pl = Math.hypot(px, pz), lean = pl > 2 ? 1.6 / pl : 0;
+    // spider leans toward its intact side: the cut side loses mobility
+    const home = V(HUB.x + px * lean, HUB.y + Math.sin(boss.time * 1.7) * .35, HUB.z + pz * lean);
+    const pXZ = V(player.pos.x - boss.pos.x, 0, player.pos.z - boss.pos.z);
+    const pYaw = Math.atan2(pXZ.x, pXZ.z), st = boss.state, k2 = clamp(dt * 2, 0, 1);
+
+    if (st === 'intro') { if (boss.t <= 0) go('idle', 1.1); }
+    else if (st === 'idle') {
+      boss.pos.lerp(home, k2); boss.yaw = angLerp(boss.yaw, pYaw, k2);
+      if (boss.t <= 0) {
+        if (cutN > 0 && Math.random() < .5) go('repair', 2.2);
+        else {
+          const kinds = intact.length ? ['lunge', 'spit', 'sweep'] : ['spit', 'sweep'];
+          beginTele(kinds[(Math.random() * kinds.length) | 0]);
+        }
+      }
+    }
+    else if (st === 'tele') {
+      const k = boss.kind;
+      const aim = k === 'lunge' ? Math.atan2(boss.lunge.p.x - HUB.x, boss.lunge.p.z - HUB.z) : pYaw;
+      boss.yaw = angLerp(boss.yaw, aim, clamp(dt * 8, 0, 1)); boss.pos.lerp(home, k2);
+      sweepWrap.position.set(boss.pos.x, .1, boss.pos.z); sweepWrap.rotation.y = boss.yaw + Math.PI;
+      if (boss.t <= 0) {
+        if (k === 'lunge') {
+          if (boss.lunge.cut) go('exposed', 1.0); // strand cut mid-wind-up: lunge cancelled, spider exposed
+          else {
+            boss.lunge.mesh.material.color.set(0xf4f4ff);
+            boss.from.copy(boss.pos);
+            boss.dirL.copy(boss.lunge.p).sub(HUB).normalize();
+            boss.reach = .8 * boss.lunge.p.distanceTo(HUB); boss.lungeHit = false;
+            go('act', .9, 'lunge');
+          }
+        } else if (k === 'spit') {
+          blob.active = true; blob.u = 0; blob.from.copy(boss.pos); blob.to.set(boss.target.x, .6, boss.target.z);
+          blob.m.visible = true; go('act', .35, 'spit');
+        } else {
+          sweepWrap.visible = false;
+          const dx = player.pos.x - boss.pos.x, dz = player.pos.z - boss.pos.z, d = Math.hypot(dx, dz) || 1;
+          if (d < 7.5 && (dx * Math.sin(boss.yaw) + dz * Math.cos(boss.yaw)) / d > .2) hitPlayer();
+          go('act', .4, 'sweep');
+        }
+      }
+    }
+    else if (st === 'act') {
+      const f = (boss.dur - boss.t) / boss.dur;
+      if (boss.kind === 'lunge') {
+        const end = boss.from.clone().addScaledVector(boss.dirL, boss.reach);
+        if (f < .4) boss.pos.lerpVectors(boss.from, end, 1 - (1 - f / .4) ** 2);
+        else boss.pos.lerpVectors(end, boss.from, clamp((f - .4) / .6, 0, 1));
+        if (!boss.lungeHit && boss.pos.distanceTo(player.pos) < 3.4) { boss.lungeHit = true; hitPlayer(); }
+      }
+      if (boss.t <= 0) {
+        if (boss.kind === 'lunge') boss.pos.copy(boss.from);
+        go('exposed', boss.kind === 'lunge' ? 1.3 : 1.1);
+      }
+    }
+    else if (st === 'exposed') {
+      boss.exposed = true; boss.pos.lerp(home, k2);
+      if (boss.t <= 0) go('idle', 1.3);
+    }
+    else if (st === 'repair') {
+      boss.exposed = true; boss.pos.lerp(home, k2);
+      if (boss.t <= 0) { repairOne(); go('idle', 1.3); }
+    }
+  }
+
+  function blobTick(dt) {
+    if (!blob.active) return;
+    blob.u = Math.min(1, blob.u + dt / .7);
+    blob.m.position.lerpVectors(blob.from, blob.to, blob.u);
+    blob.m.position.y += Math.sin(blob.u * Math.PI) * 4;
+    if (blob.u >= 1) {
+      blob.active = false; blob.m.visible = false; spitMarker.visible = false;
+      burst(blob.to, 0xf6fbff, 12, 7);
+      if (Math.hypot(player.pos.x - blob.to.x, player.pos.z - blob.to.z) < 3.2) {
+        player.slowT = 2.5; pop(player.pos.clone().add(V(0, 1.5, 0)), 'SLOWED', '#cfe9ff', true);
+        blip(300, .3, 'triangle', .08, -200);
+      }
+    }
+  }
+
+  function slTick(dt) {
+    if (boss.phase === 2) {
+      spawnT -= dt;
+      if (spawnT <= 0) { spawnT = 9; spawnSpiderling(); spawnSpiderling(); }
+    }
+    for (let i = spiderlings.length - 1; i >= 0; i--) {
+      const s = spiderlings[i];
+      s.life -= dt;
+      if (s.life <= 0) { scene.remove(s.m); spiderlings.splice(i, 1); continue; }
+      const d = player.pos.clone().sub(s.m.position), L = d.length();
+      if (L > .01) s.m.position.addScaledVector(d, Math.min(1, 7.5 * dt / L));
+      s.m.rotation.y += dt * 6;
+      if (s.m.position.distanceTo(player.pos) < 1.1) { scene.remove(s.m); spiderlings.splice(i, 1); hitPlayer(); }
+    }
+  }
+
+  function playerTick(dt) {
+    const fx = Math.sin(camYaw), fz = Math.cos(camYaw);
+    let mx = 0, mz = 0, my = 0;
+    if (keys.KeyW) { mx += fx; mz += fz; } if (keys.KeyS) { mx -= fx; mz -= fz; }
+    if (keys.KeyD) { mx += fz; mz -= fx; } if (keys.KeyA) { mx -= fz; mz += fx; }
+    if (keys.Space) my += 1;
+    if (keys.ShiftLeft || keys.ShiftRight) my -= 1;
+    const hl = Math.hypot(mx, mz), sp = player.slowT > 0 ? 7 : 14, k = 1 - Math.exp(-dt * 9);
+    const dashing = player.dashT > 0;
+    if (dashing) player.vel.set(fx * 60, my * 6, fz * 60);
+    else {
+      player.vel.x += ((hl ? mx / hl * sp : 0) - player.vel.x) * k;
+      player.vel.z += ((hl ? mz / hl * sp : 0) - player.vel.z) * k;
+      player.vel.y += (my * 9 - player.vel.y) * k;
+    }
+    player.pos.addScaledVector(player.vel, dt);
+    const r = Math.hypot(player.pos.x, player.pos.z);
+    if (r > 29) { player.pos.x *= 29 / r; player.pos.z *= 29 / r; }
+    player.pos.y = clamp(player.pos.y, 1, 14);
+    if (dashing) { player.dashT -= dt; checkSting(); }
+    player.slowT -= dt; player.inv -= dt; player.dashCd -= dt;
+  }
+
+  function startDash() {
+    if (gs.over || player.dashCd > 0) return;
+    player.dashT = .2; player.dashCd = 1; player.hit.boss = false;
+    blip(700, .12, 'square', .06, 500); burst(player.pos, 0xffffff, 5, 3);
+  }
+
+  function bossVisual(dtR) {
+    spider.position.copy(boss.pos); spider.rotation.y = boss.yaw;
+    spider.rotation.z = gs.won ? Math.min(1.45, spider.rotation.z + dtR * 1.5) : 0;
+    const tele = boss.state === 'tele', sweep = boss.kind === 'sweep';
+    bodyMat.emissiveIntensity = tele ? .35 + .35 * Math.sin(realT * 25) : 0;
+    abdMat.emissiveIntensity = boss.exposed ? .6 + .4 * Math.sin(realT * 14) : 0;
+    const liftT = (tele && sweep) ? -.9 : (boss.state === 'act' && sweep) ? .7 : 0;
+    boss.lift += (liftT - boss.lift) * Math.min(1, dtR * 10);
+    for (const g of legs) g.rotation.x = boss.lift;
+  }
+
+  function reset() {
+    gs.over = false; gs.won = false; gs.endT = 0; gs.time = 0; gs.score = 0; gs.cuts = 0; gs.kills = 0;
+    boss.hp = boss.max; boss.phase = 1; boss.exposed = false; boss.pos.copy(HUB); boss.yaw = 0;
+    boss.lunge = null; boss.lift = 0; boss.time = 0;
+    go('intro', .8);
+    for (const s of spokes) { s.cut = false; s.mesh.visible = true; s.mesh.material.color.set(0xf4f4ff); }
+    for (const s of spiderlings) scene.remove(s.m);
+    spiderlings.length = 0; spawnT = 0;
+    blob.active = false; blob.m.visible = false; spitMarker.visible = false; sweepWrap.visible = false;
+    player.pos.set(0, 4, 18); player.vel.set(0, 0, 0); player.hp = 5; player.inv = 0;
+    player.dashT = 0; player.dashCd = 0; player.slowT = 0;
+    camYaw = Math.PI; camBase.set(0, 7, 27);
+    for (const p of pops) p.el.remove();
+    pops.length = 0; hitStop = 0; shake = 0;
+    $('end').style.display = 'none';
+  }
+  function restart() { if (gs.over && gs.endT >= .5) reset(); }
+
+  function tick(dtR) {
+    realT += dtR;
+    let dt = dtR;
+    if (hitStop > 0) { hitStop -= dtR; dt = 0; }   // hit-stop freezes the simulation only
+    if (gs.over) gs.endT += dtR;
+    else if (dt > 0) { gs.time += dt; playerTick(dt); bossTick(dt); blobTick(dt); slTick(dt); }
+    // always-on visuals
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const p = parts[i]; p.life -= dtR; p.v.y -= dtR * 14;
+      p.o.position.addScaledVector(p.v, dtR); p.o.rotation.x += dtR * 9;
+      if (p.life <= 0) { scene.remove(p.o); parts.splice(i, 1); }
+    }
+    for (let i = pops.length - 1; i >= 0; i--) {
+      const p = pops[i]; p.t += dtR; p.pos.y += dtR * 1.3;
+      const v = p.pos.clone().project(cam);
+      if (p.t > .9 || v.z > 1) { p.el.remove(); pops.splice(i, 1); continue; }
+      p.el.style.left = ((v.x + 1) / 2 * innerWidth) + 'px';
+      p.el.style.top = ((1 - v.y) / 2 * innerHeight) + 'px';
+      p.el.style.opacity = String(1 - p.t / .9);
+    }
+    bossVisual(dtR);
+    wasp.position.copy(player.pos); wasp.rotation.y = camYaw;
+    wasp.visible = player.inv <= 0 || Math.floor(realT * 16) % 2 === 0;
+    for (const w of wings) w.pv.rotation.z = w.s * (.35 + .35 * Math.sin(realT * 50));
+    // camera trails behind the wasp; shake adds jitter
+    const fx = Math.sin(camYaw), fz = Math.cos(camYaw);
+    camBase.lerp(V(player.pos.x - fx * 9.5, player.pos.y + 3, player.pos.z - fz * 9.5), 1 - Math.exp(-dtR * 7));
+    shake *= Math.exp(-dtR * 9);
+    cam.position.set(camBase.x + rnd(-1, 1) * shake, camBase.y + rnd(-1, 1) * shake, camBase.z + rnd(-1, 1) * shake);
+    cam.lookAt(player.pos.x, player.pos.y + .6, player.pos.z);
+    // HUD
+    const hp = Math.max(0, player.hp);
+    $('hearts').textContent = '♥'.repeat(hp) + '♡'.repeat(5 - hp);
+    $('bossfill').style.width = (boss.hp / boss.max * 100) + '%';
+    $('time').textContent = fmt(gs.time);
+    $('score').textContent = 'Score ' + gs.score;
+    $('best').textContent = 'Best ' + Math.max(best, gs.score);
+    $('cdfill').style.width = (100 * (1 - clamp(player.dashCd, 0, 1))) + '%';
+  }
+
+  // ---------- input ----------
+  addEventListener('keydown', e => {
+    keys[e.code] = true;
+    if (e.code === 'Space') e.preventDefault();
+    if (e.code === 'KeyR') restart();
+  });
+  addEventListener('keyup', e => { keys[e.code] = false; });
+  addEventListener('blur', () => { for (const k in keys) keys[k] = false; dragging = false; });
+  addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    dragging = true;
+    if (gs.over) restart(); else startDash();
+  });
+  addEventListener('pointerup', () => { dragging = false; });
+  addEventListener('pointermove', e => { if (dragging) camYaw -= e.movementX * .008; });
+  addEventListener('resize', () => {
+    cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight);
+  });
+
+  // ---------- loop: rAF scheduled first, dt clamped, per-frame try/catch ----------
+  let last = -1;
+  function frame(now) {
+    requestAnimationFrame(frame);
+    const dtR = last < 0 ? 0 : clamp((now - last) / 1000, 0, 1 / 30);
+    last = now;
+    try { tick(dtR); } catch (e) { console.error(e); }
+    try { renderer.render(scene, cam); } catch (e) { console.error(e); }
+  }
+  reset(); requestAnimationFrame(frame);
+}
+main();
+</script>
+</body>
+</html>

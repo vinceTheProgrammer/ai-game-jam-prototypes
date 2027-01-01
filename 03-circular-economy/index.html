@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Circular - Anti-Waste Puzzle Arcade</title>
+<style>
+html,body{margin:0;height:100%;background:#0b130e;display:flex;align-items:center;justify-content:center;overflow:hidden}
+canvas{width:min(100vw,calc(100vh*6/7));height:auto;aspect-ratio:600/700;background:#16261d;border-radius:12px;box-shadow:0 0 30px #0008;cursor:pointer;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c" width="600" height="700"></canvas>
+<script>
+(() => {
+'use strict';
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const W = 600, H = 700, CX = 300, CY = 340, R = 200, N = 16, SR = 30, TAU = Math.PI * 2;
+const TYPES = [
+  { name: 'Bottle', icon: '🍾', col: '#2e8b57' },
+  { name: 'Can', icon: '🥫', col: '#b03a2e' },
+  { name: 'Paper', icon: '📄', col: '#2f6fb5' },
+  { name: 'Shirt', icon: '👕', col: '#7d3c98' },
+];
+const LANDFILL_MAX = 10, REBORN_TIER = 3, REBORN_SCORE = 200;
+const MAX_STEP = 0.6, MIN_STEP = 0.25, SPAWN_EVERY = 3;
+const TOP = [0, 1, N - 1, 2, N - 2];            // slots the spawner may use ("near top")
+const BTN = { x: W - 130, y: H - 52, w: 110, h: 38 };
+const rndInt = n => Math.floor(Math.random() * n);
+const mk = (t, v) => ({ t, v });
+const pos = d => { const a = -Math.PI / 2 + d * TAU / N; return { x: CX + R * Math.cos(a), y: CY + R * Math.sin(a) }; };
+const inBtn = p => p.x >= BTN.x && p.x <= BTN.x + BTN.w && p.y >= BTN.y && p.y <= BTN.y + BTN.h;
+const stepInterval = () => Math.max(MIN_STEP, MAX_STEP - steps * 0.0015);
+const animP = () => over ? 0 : Math.min(1, stepTimer / stepInterval());
+
+let best = 0;
+try { best = +localStorage.getItem('circular_best') || 0; } catch (e) {}
+
+let slots, held, score, landfill, steps, stepTimer, over, parts, pops, msg, msgT, mouse;
+
+function say(t) { msg = t; msgT = 2.5; }
+function updateBest() {
+  if (score > best) { best = score; try { localStorage.setItem('circular_best', String(best)); } catch (e) {} }
+}
+
+function reset() {
+  slots = Array(N).fill(null);
+  slots[3] = mk(0, 1); slots[7] = mk(0, 1);     // guaranteed merge available from the start
+  slots[10] = mk(rndInt(4), 1); slots[13] = mk(rndInt(4), 1);
+  held = null; score = 0; landfill = 0; steps = 0; stepTimer = 0;
+  over = false; parts = []; pops = [];
+  say('Pick up an item, then click a matching one to merge');
+}
+
+function endGame() {
+  over = true; updateBest(); say('The landfill is full!');
+}
+
+function spawn() {
+  const k = TOP.find(i => !slots[i]);
+  if (k === undefined) {                          // no room near the top: item falls into landfill
+    landfill++; say('An item fell into landfill!');
+    if (landfill >= LANDFILL_MAX) endGame();
+  } else {
+    slots[k] = mk(rndInt(TYPES.length), 1);
+  }
+}
+
+function step() {
+  slots.unshift(slots.pop());                     // ring turns clockwise one slot
+  steps++;
+  if (steps % SPAWN_EVERY === 0) spawn();
+}
+
+function pop(col, text, ref, k) {
+  if (ref) pops.push({ ref, t: 0 });
+  const p = pos(k);
+  for (let i = 0; i < 12; i++) {
+    const a = Math.random() * TAU, s = 60 + Math.random() * 140;
+    parts.push({ x: p.x, y: p.y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.6, col });
+  }
+  parts.push({ x: p.x, y: p.y - 30, vx: 0, vy: -50, life: 1, col: '#fff', text });
+}
+
+function click(k) {
+  const it = slots[k];
+  if (!held) { if (it) { held = it; slots[k] = null; } return; }
+  if (!it) { slots[k] = held; held = null; return; }          // drop into empty slot
+  if (it.t !== held.t || it.v !== held.v) return;             // no match: nothing happens
+  const col = TYPES[it.t].col;
+  if (it.v >= REBORN_TIER) {
+    slots[k] = null; score += REBORN_SCORE;
+    pop(col, 'REBORN +' + REBORN_SCORE, null, k); say('Reborn! Space freed on the ring.');
+  } else {
+    const pts = it.v * 10, merged = mk(it.t, it.v + 1);
+    slots[k] = merged; score += pts;
+    pop(col, '+' + pts, merged, k); say('Merged into tier ' + merged.v + '!');
+  }
+  held = null; updateBest();
+}
+
+function update(dt) {
+  for (const p of parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
+  parts = parts.filter(p => p.life > 0);
+  for (const p of pops) p.t += dt;
+  pops = pops.filter(p => p.t < 0.35);
+  if (msgT > 0) msgT -= dt;
+  if (over) return;
+  stepTimer += dt;
+  const iv = stepInterval();
+  if (stepTimer >= iv) { stepTimer -= iv; step(); }
+}
+
+function drawItem(x, y, it, pulse) {
+  const s = 1 + 0.12 * (it.v - 1) + pulse;
+  ctx.save(); ctx.translate(x, y); ctx.scale(s, s);
+  ctx.beginPath(); ctx.arc(0, 0, SR - 4, 0, TAU); ctx.fillStyle = TYPES[it.t].col; ctx.fill();
+  ctx.lineWidth = 3; ctx.strokeStyle = it.v >= REBORN_TIER ? '#ffd166' : 'rgba(255,255,255,.35)'; ctx.stroke();
+  ctx.font = '24px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#fff'; ctx.fillText(TYPES[it.t].icon, 0, 2);
+  ctx.beginPath(); ctx.arc(SR - 6, -SR + 6, 10, 0, TAU); ctx.fillStyle = '#000'; ctx.fill();
+  ctx.font = 'bold 12px sans-serif'; ctx.fillStyle = '#fff'; ctx.fillText(String(it.v), SR - 6, -SR + 7);
+  ctx.restore();
+}
+
+function draw() {
+  const anim = animP();
+  ctx.fillStyle = '#16261d'; ctx.fillRect(0, 0, W, H);
+  ctx.textBaseline = 'middle';
+
+  // HUD
+  ctx.textAlign = 'left'; ctx.fillStyle = '#7fd19a'; ctx.font = 'bold 30px sans-serif';
+  ctx.fillText('CIRCULAR', 20, 32);
+  ctx.textAlign = 'right'; ctx.font = '16px sans-serif'; ctx.fillStyle = '#dfe9e2';
+  ctx.fillText('Score ' + score, W - 20, 24); ctx.fillText('Best ' + best, W - 20, 46);
+  ctx.textAlign = 'left'; ctx.fillText('Landfill ' + landfill + ' / ' + LANDFILL_MAX, 20, 70);
+  ctx.fillStyle = '#33493c'; ctx.fillRect(20, 82, 200, 12);
+  ctx.fillStyle = landfill >= 7 ? '#e74c3c' : '#c9a227'; ctx.fillRect(20, 82, 200 * landfill / LANDFILL_MAX, 12);
+
+  // ring + spawn marker
+  ctx.beginPath(); ctx.arc(CX, CY, R, 0, TAU); ctx.strokeStyle = '#2c4a38'; ctx.lineWidth = 14; ctx.stroke();
+  ctx.textAlign = 'center'; ctx.font = '12px sans-serif'; ctx.fillStyle = '#7fd19a';
+  ctx.fillText('SPAWN', CX, CY - R - SR - 14);
+
+  // slots
+  for (let k = 0; k < N; k++) {
+    const it = slots[k], q = pos(it ? k - 1 + anim : k);
+    if (!it) {
+      ctx.beginPath(); ctx.arc(q.x, q.y, SR - 4, 0, TAU);
+      ctx.fillStyle = '#0d1a12'; ctx.fill(); ctx.strokeStyle = '#2c4a38'; ctx.lineWidth = 2; ctx.stroke();
+      continue;
+    }
+    const pp = pops.find(x => x.ref === it);
+    drawItem(q.x, q.y, it, pp ? 0.3 * Math.sin(Math.PI * pp.t / 0.35) : 0);
+  }
+
+  // particles
+  for (const p of parts) {
+    ctx.globalAlpha = Math.min(1, p.life);
+    if (p.text) { ctx.font = 'bold 16px sans-serif'; ctx.fillStyle = p.col; ctx.textAlign = 'center'; ctx.fillText(p.text, p.x, p.y); }
+    else { ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, TAU); ctx.fillStyle = p.col; ctx.fill(); }
+  }
+  ctx.globalAlpha = 1;
+
+  // held item follows cursor
+  if (held && mouse && !over) { ctx.globalAlpha = 0.8; drawItem(mouse.x, mouse.y, held, 0); ctx.globalAlpha = 1; }
+
+  // status lines, button
+  ctx.textAlign = 'left'; ctx.font = '16px sans-serif'; ctx.fillStyle = '#dfe9e2';
+  ctx.fillText(held ? 'Holding: ' + TYPES[held.t].name + ' (tier ' + held.v + ')' : 'Hand empty', 20, H - 80);
+  if (msgT > 0) { ctx.globalAlpha = Math.min(1, msgT); ctx.fillStyle = '#ffd166'; ctx.font = '14px sans-serif'; ctx.fillText(msg, 20, H - 56); ctx.globalAlpha = 1; }
+  ctx.fillStyle = '#7b9a86'; ctx.font = '12px sans-serif';
+  ctx.fillText('Click item to pick up, matching item to merge, empty slot to drop. R restarts.', 20, H - 30);
+  ctx.fillStyle = '#2e8b57'; ctx.fillRect(BTN.x, BTN.y, BTN.w, BTN.h);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 16px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('Restart', BTN.x + BTN.w / 2, BTN.y + BTN.h / 2);
+
+  if (over) {
+    ctx.fillStyle = 'rgba(0,0,0,.7)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+    ctx.font = 'bold 34px sans-serif'; ctx.fillText('LANDFILL FULL', CX, CY - 20);
+    ctx.font = '18px sans-serif'; ctx.fillText('Score ' + score + '  |  Best ' + best, CX, CY + 20);
+    ctx.fillText('Click anywhere or press R to restart', CX, CY + 52);
+  }
+}
+
+// input
+const toLocal = e => { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height }; };
+cv.addEventListener('pointermove', e => { mouse = toLocal(e); });
+cv.addEventListener('pointerleave', () => { mouse = null; });
+cv.addEventListener('pointerdown', e => {
+  const p = toLocal(e);
+  if (over || inBtn(p)) { reset(); return; }
+  const anim = animP();
+  let hit = -1, bd = SR + 6;
+  for (let k = 0; k < N; k++) {
+    const q = pos(slots[k] ? k - 1 + anim : k), d = Math.hypot(q.x - p.x, q.y - p.y);
+    if (d < bd) { bd = d; hit = k; }
+  }
+  if (hit >= 0) click(hit);
+});
+addEventListener('keydown', e => { if (e.key === 'r' || e.key === 'R') reset(); });
+
+// loop: next frame is requested before any work, so an error cannot stall it; dt is clamped
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
+  last = now;
+  try { update(dt); draw(); } catch (err) { console.error(err); }
+}
+
+reset();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

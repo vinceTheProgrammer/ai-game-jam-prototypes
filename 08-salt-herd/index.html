@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Salt Herd</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#e9c88f;font-family:system-ui,sans-serif;user-select:none}
+canvas{display:block}
+#hud{position:fixed;top:12px;left:14px;color:#3b2a14;font-size:20px;font-weight:700;text-shadow:0 1px 0 #fff8;pointer-events:none}
+#hud small{display:block;font-size:13px;font-weight:600;opacity:.85}
+#hint{position:fixed;bottom:14px;left:0;width:100%;text-align:center;color:#3b2a14;font-size:15px;font-weight:600;pointer-events:none}
+#over{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:#0007;color:#fff;font-size:24px;text-align:center;cursor:pointer}
+#over div{background:#3b2a14e6;padding:26px 36px;border-radius:12px}
+.pop{position:fixed;color:#fff;font-weight:800;font-size:18px;text-shadow:0 2px 0 #0007;pointer-events:none;transform:translate(-50%,-50%);animation:rise .9s ease-out forwards}
+@keyframes rise{to{transform:translate(-50%,-140%);opacity:0}}
+</style>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js"}}</script>
+</head>
+<body>
+<div id="hud"></div>
+<div id="hint"></div>
+<div id="over"><div id="overtxt"></div></div>
+<script type="module">
+import * as THREE from 'three';
+
+const CFG = { HX: 19, HZ: 13, DOG: 9, BARK: 4.5, FLEE: 5, BFLEE: 9, GMAX: 3.2, GFMAX: 6.5, STORM0: -26, STORM_END: 21, PH: 4 };
+const $hud = document.getElementById('hud'), $over = document.getElementById('over'), $otxt = document.getElementById('overtxt'), $hint = document.getElementById('hint');
+const HINT = 'Move the mouse to herd goats into the pen. Hold click to bark.';
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+let best = 0;
+try { best = +localStorage.getItem('salt-herd-best') || 0; } catch (e) {}
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#e9c88f');
+scene.fog = new THREE.Fog('#e9c88f', 38, 85);
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 200);
+const CAM = new THREE.Vector3(0, 28, 22);
+camera.position.copy(CAM); camera.lookAt(0, 0, 0);
+scene.add(new THREE.AmbientLight('#fff4e0', 0.65));
+const sun = new THREE.DirectionalLight('#fff1d6', 0.9); sun.position.set(-10, 20, 8); scene.add(sun);
+
+// ---------- shared materials / geometry (primitives only) ----------
+const M = c => new THREE.MeshLambertMaterial({ color: c });
+const mSand = M('#dcb56e'), mWall = M('#b9824e'), mRock = M('#7d6048'), mGoat = M('#f4f1ea'), mGoatHead = M('#3a3128');
+const mDog = M('#6b4423'), mDogHead = M('#8a5a2e'), mPan = M('#f2ead6'), mHut = M('#d8c3a0'), mDune = M('#e0bc78');
+const mDebris = [M('#f4f1ea'), M('#c9924f'), M('#d94b3a')];
+const mStormWall = new THREE.MeshLambertMaterial({ color: '#b8793f', transparent: true, opacity: 0.9 });
+const mDust = new THREE.MeshLambertMaterial({ color: '#c9924f', transparent: true, opacity: 0.35, depthWrite: false });
+const gBox = new THREE.BoxGeometry(1, 1, 1), gSph = new THREE.SphereGeometry(1, 10, 8), gGoatBody = new THREE.BoxGeometry(0.9, 0.6, 0.5);
+const gRing = new THREE.RingGeometry(0.95, 1, 48); gRing.rotateX(-Math.PI / 2);
+
+const ground = new THREE.Mesh(gBox, mSand); ground.scale.set(80, 1, 60); ground.position.y = -0.5; scene.add(ground);
+for (let i = 0; i < 14; i++) { // decoration beyond the playfield
+  const d = new THREE.Mesh(gSph, mDune); d.scale.set(rnd(4, 7), rnd(1, 2), rnd(3, 5));
+  d.position.set(rnd(-30, 30), 0, (i % 2 ? 1 : -1) * rnd(17, 26)); scene.add(d);
+}
+for (let i = 0; i < 8; i++) { // village huts behind the map
+  const h = new THREE.Mesh(gBox, mHut); h.scale.set(1.8, 1.6, 1.8);
+  h.position.set(rnd(-26, 26), 0.8, (i % 2 ? 1 : -1) * rnd(15, 20)); scene.add(h);
+}
+
+// ---------- dog ----------
+const dog = { x: -2, z: 0, ang: 0, mesh: new THREE.Group() };
+const dBody = new THREE.Mesh(gBox, mDog); dBody.scale.set(1.1, 0.6, 0.6); dBody.position.y = 0.4;
+const dHead = new THREE.Mesh(gSph, mDogHead); dHead.scale.setScalar(0.32); dHead.position.set(0.7, 0.7, 0);
+const dRing = new THREE.Mesh(gRing, new THREE.MeshBasicMaterial({ color: '#fff', transparent: true, opacity: 0.35, depthWrite: false }));
+dRing.position.y = 0.05;
+dog.mesh.add(dBody, dHead, dRing); scene.add(dog.mesh);
+const tgt = { x: dog.x, z: dog.z };
+
+// ---------- storm ----------
+const stormFront = new THREE.Mesh(gBox, mStormWall); scene.add(stormFront);
+const stormDust = new THREE.Mesh(gBox, mDust); scene.add(stormDust);
+let stormX = CFG.STORM0;
+
+// ---------- particle pool ----------
+const POOL = [];
+for (let i = 0; i < 220; i++) {
+  const m = new THREE.Mesh(gBox, mDebris[0]); m.scale.setScalar(0.2); m.visible = false; scene.add(m);
+  POOL.push({ m, life: 0, vx: 0, vy: 0, vz: 0 });
+}
+function burst(x, z, n, mat, spd, up) {
+  let k = 0;
+  for (const p of POOL) {
+    if (p.life > 0) continue;
+    p.life = rnd(0.4, 0.9); p.m.visible = true; p.m.material = mat; p.m.position.set(x, 0.5, z);
+    const a = rnd(0, 6.283), s = rnd(0.3, 1) * spd;
+    p.vx = Math.cos(a) * s; p.vz = Math.sin(a) * s; p.vy = rnd(0.5, 1) * up;
+    if (++k >= n) break;
+  }
+}
+function updParts(dt) {
+  for (const p of POOL) {
+    if (p.life <= 0) continue;
+    p.life -= dt; p.vy -= 14 * dt;
+    p.m.position.x += p.vx * dt; p.m.position.z += p.vz * dt;
+    p.m.position.y = Math.max(0.1, p.m.position.y + p.vy * dt);
+    p.m.rotation.x += dt * 5;
+    if (p.life <= 0) p.m.visible = false;
+  }
+}
+function popup(x, y, z, text, color) {
+  const v = new THREE.Vector3(x, y, z).project(camera);
+  const el = document.createElement('div'); el.className = 'pop'; el.textContent = text; el.style.color = color;
+  el.style.left = ((v.x + 1) / 2 * innerWidth) + 'px'; el.style.top = ((1 - v.y) / 2 * innerHeight) + 'px';
+  document.body.appendChild(el); setTimeout(() => el.remove(), 900);
+}
+
+// ---------- audio (optional, never throws) ----------
+let AC = null;
+function blip(f, dur, type = 'square', slide = 0) {
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain(), t = AC.currentTime;
+    o.type = type; o.frequency.setValueAtTime(f, t); o.frequency.linearRampToValueAtTime(f + slide, t + dur);
+    g.gain.setValueAtTime(0.08, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g).connect(AC.destination); o.start(t); o.stop(t + dur);
+  } catch (e) {}
+}
+
+// ---------- level state ----------
+let goats = [], rocks = [], walls = [], objs = [], pen = { x: 0, z: 0 };
+let level = 1, total = 0, penned = 0, lostN = 0, score = 0;
+let levelEnding = false, endT = 0, gameOver = false, overAt = 0, shake = 0, barking = false, haveMouse = false, T = 0, lastHud = '';
+
+function add(o) { scene.add(o); objs.push(o); return o; }
+function clearLevel() {
+  for (const o of objs) scene.remove(o);
+  for (const g of goats) scene.remove(g.mesh);
+  objs = []; goats = []; rocks = []; walls = [];
+}
+function makeWall(x0, x1, z0, z1) {
+  walls.push({ x0, x1, z0, z1 });
+  const m = add(new THREE.Mesh(gBox, mWall));
+  m.scale.set(x1 - x0, 1.6, z1 - z0); m.position.set((x0 + x1) / 2, 0.8, (z0 + z1) / 2);
+}
+// gap: 'N' (-z), 'S' (+z), 'W' (-x), 'E' (+x); opening is 3 units wide, centred on that edge
+function buildPen(px, pz, gap) {
+  const P = CFG.PH, T2 = 0.5;
+  const edges = [{ k: 'N', h: true, c: pz - P }, { k: 'S', h: true, c: pz + P }, { k: 'W', h: false, c: px - P }, { k: 'E', h: false, c: px + P }];
+  for (const e of edges) {
+    const a = e.h ? px : pz, lo = a - P, hi = a + P;
+    const parts = e.k === gap ? [[lo, a - 1.5], [a + 1.5, hi]] : [[lo, hi]];
+    for (const [p, q] of parts) {
+      if (e.h) makeWall(p, q, e.c - T2 / 2, e.c + T2 / 2);
+      else makeWall(e.c - T2 / 2, e.c + T2 / 2, p, q);
+    }
+  }
+  const floor = add(new THREE.Mesh(gBox, mPan)); floor.scale.set(P * 2, 0.05, P * 2); floor.position.set(px, 0.03, pz);
+  pen = { x: px, z: pz };
+}
+const inPen = (x, z) => Math.abs(x - pen.x) < CFG.PH - 0.4 && Math.abs(z - pen.z) < CFG.PH - 0.4;
+
+function makeGoat(x, z) {
+  const grp = new THREE.Group();
+  const b = new THREE.Mesh(gGoatBody, mGoat); b.position.y = 0.3;
+  const h = new THREE.Mesh(gSph, mGoatHead); h.scale.setScalar(0.22); h.position.set(0.5, 0.45, 0);
+  grp.add(b, h); grp.position.set(x, 0, z); scene.add(grp);
+  return { x, z, vx: rnd(-1, 1), vz: rnd(-1, 1), s: 0, pop: 0, ph: rnd(0, 6), mesh: grp }; // s: 0 free, 1 penned, 2 lost
+}
+
+// Resolve circle (radius r) against walls (AABB) and rocks (circles), clamp to map.
+function resolve(o, r) {
+  for (const w of walls) {
+    const cx = clamp(o.x, w.x0, w.x1), cz = clamp(o.z, w.z0, w.z1);
+    const dx = o.x - cx, dz = o.z - cz, d2 = dx * dx + dz * dz;
+    if (d2 >= r * r) continue;
+    if (d2 > 1e-6) { const d = Math.sqrt(d2), p = r - d; o.x += dx / d * p; o.z += dz / d * p; }
+    else {
+      const ex = Math.min(o.x - w.x0, w.x1 - o.x), ez = Math.min(o.z - w.z0, w.z1 - o.z);
+      if (ex < ez) o.x += (o.x - w.x0 < w.x1 - o.x ? -1 : 1) * (ex + r);
+      else o.z += (o.z - w.z0 < w.z1 - o.z ? -1 : 1) * (ez + r);
+    }
+  }
+  for (const k of rocks) {
+    const dx = o.x - k.x, dz = o.z - k.z, d = Math.hypot(dx, dz), m = r + k.r;
+    if (d < m && d > 1e-6) { o.x += dx / d * (m - d); o.z += dz / d * (m - d); }
+  }
+  o.x = clamp(o.x, -CFG.HX, CFG.HX); o.z = clamp(o.z, -CFG.HZ, CFG.HZ);
+}
+
+function startLevel(L) {
+  clearLevel();
+  level = L; penned = 0; lostN = 0; stormX = CFG.STORM0; levelEnding = false;
+  dog.x = -2; dog.z = 0; tgt.x = dog.x; tgt.z = dog.z;
+
+  const px = rnd(5, 13), pz = rnd(-7, 7);
+  buildPen(px, pz, 'W'); // goats always arrive from the west, so the opening faces them
+
+  const nRocks = Math.min(10, (L - 1) * 3);
+  for (let t = 0; rocks.length < nRocks && t < 400; t++) {
+    const x = rnd(-3, 19), z = rnd(-11, 11), s = rnd(1.3, 2.2);
+    if (Math.abs(x - px) < CFG.PH + 6 && Math.abs(z - pz) < CFG.PH + 6) continue; // keep pen approach clear
+    if (Math.abs(x + 2) < 3.5 && Math.abs(z) < 3.5) continue;                    // keep dog start clear
+    if (rocks.some(k => Math.hypot(k.x - x, k.z - z) < k.r + 3.5)) continue;
+    const r = s * 0.62;
+    rocks.push({ x, z, r });
+    const m = add(new THREE.Mesh(gBox, mRock)); m.scale.set(s, s * 0.9, s * 1.1);
+    m.position.set(x, s * 0.45, z); m.rotation.y = rnd(0, 3);
+  }
+
+  total = Math.min(30, 20 + 3 * (L - 1));
+  for (let i = 0; i < total; i++) {
+    let x = 0, z = 0, ok = false;
+    for (let t = 0; t < 100 && !ok; t++) {
+      x = rnd(-15, -6); z = rnd(-9, 9);
+      ok = !rocks.some(k => Math.hypot(k.x - x, k.z - z) < k.r + 1);
+    }
+    goats.push(makeGoat(x, z));
+  }
+  $hint.textContent = HINT;
+  lastHud = ''; hud();
+}
+
+function endLevel() {
+  levelEnding = true; endT = 2.4;
+  best = Math.max(best, score);
+  try { localStorage.setItem('salt-herd-best', best); } catch (e) {}
+  if (penned === 0) {
+    gameOver = true; overAt = performance.now();
+    $otxt.innerHTML = 'The storm took the herd<br><b>Score ' + score + '</b> &nbsp; Best ' + best;
+    $over.style.display = 'flex';
+    $hint.textContent = 'Click or press R to restart';
+  } else {
+    $hint.textContent = 'Level ' + level + ' sealed: ' + penned + ' / ' + total + '. Next herd incoming...';
+  }
+  hud();
+}
+
+function startGame() {
+  $over.style.display = 'none';
+  gameOver = false; score = 0;
+  startLevel(1);
+}
+
+function hud() {
+  const st = Math.round(clamp((stormX - CFG.STORM0) / (CFG.STORM_END - CFG.STORM0), 0, 1) * 100);
+  const s = 'Penned ' + penned + ' / ' + total + '<small>Level ' + level + ' · Score ' + score + ' · Best ' + best + ' · Lost ' + lostN + ' · Storm ' + st + '%</small>';
+  if (s !== lastHud) { $hud.innerHTML = s; lastHud = s; }
+}
+
+// ---------- goat simulation (boids + flee + obstacles) ----------
+function updGoats(dt, fr) {
+  const free = goats.filter(g => g.s === 0), ws = barking ? 40 : 22;
+  for (const g of free) {
+    let ax = 0, az = 0, sx = 0, sz = 0, cx = 0, cz = 0, vx = 0, vz = 0, n = 0;
+    for (const o of free) {
+      if (o === g) continue;
+      const dx = o.x - g.x, dz = o.z - g.z, d2 = dx * dx + dz * dz;
+      if (d2 < 16) { n++; cx += o.x; cz += o.z; vx += o.vx; vz += o.vz; }
+      if (d2 < 1.44) { const d = Math.sqrt(d2) + 0.01, w = (1.2 - d) / d * 4; sx -= dx * w; sz -= dz * w; }
+    }
+    ax += sx; az += sz;
+    if (n) { ax += (cx / n - g.x) * 0.8 + (vx / n - g.vx) * 0.5; az += (cz / n - g.z) * 0.8 + (vz / n - g.vz) * 0.5; }
+    const dx = g.x - dog.x, dz = g.z - dog.z, dd = Math.hypot(dx, dz);
+    if (dd < fr) { const f = (fr - dd) / fr, k = dd > 1e-3 ? 1 / dd : 0; ax += dx * k * f * ws; az += dz * k * f * ws; }
+    for (const k of rocks) {
+      const rx = g.x - k.x, rz = g.z - k.z, d = Math.hypot(rx, rz), m = k.r + 1.2;
+      if (d < m && d > 1e-6) { const f = (m - d) * 25 / d; ax += rx * f; az += rz * f; }
+    }
+    ax += Math.sin(T * 0.9 + g.ph) * 1.2; az += Math.cos(T * 0.7 + g.ph) * 1.2;
+    g.vx += ax * dt; g.vz += az * dt;
+    const sp = Math.hypot(g.vx, g.vz), maxS = dd < fr ? CFG.GFMAX : CFG.GMAX;
+    if (sp > maxS) { g.vx *= maxS / sp; g.vz *= maxS / sp; }
+    const drag = 1 - Math.min(1, 0.6 * dt); g.vx *= drag; g.vz *= drag;
+    g.x += g.vx * dt; g.z += g.vz * dt;
+    resolve(g, 0.35);
+    if (inPen(g.x, g.z)) {
+      g.s = 1; g.pop = 1; penned++; score++;
+      burst(g.x, g.z, 14, mDebris[0], 4, 5);
+      popup(g.x, 1.2, g.z, '+1', '#fff');
+      blip(620, 0.25, 'sawtooth', 180); // bleat
+      shake = Math.max(shake, 0.12);
+    } else if (g.x < stormX) {
+      g.s = 2; lostN++;
+      burst(g.x, g.z, 10, mDebris[1], 3, 3);
+      popup(g.x, 1.2, g.z, 'lost', '#ffb0a0');
+      blip(150, 0.3, 'square', -80);
+    }
+  }
+  for (const g of goats) {
+    if (g.s === 2) { g.mesh.visible = false; continue; }
+    if (g.s === 0) g.mesh.rotation.y = -Math.atan2(g.vz, g.vx);
+    else { g.pop = Math.max(0, g.pop - dt * 2.5); g.mesh.scale.setScalar(1 + 0.6 * g.pop); }
+    g.mesh.position.set(g.x, g.s === 0 ? 0.02 + Math.abs(Math.sin(T * 9 + g.ph)) * 0.08 : 0.02, g.z);
+  }
+}
+
+// ---------- main step ----------
+const ndc = new THREE.Vector2(), ray = new THREE.Raycaster(), gp = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), hit = new THREE.Vector3();
+
+function step(dt) {
+  T += dt;
+  updParts(dt);
+  shake = Math.max(0, shake - dt * 2.5);
+  if (!gameOver) {
+    if (haveMouse) { ray.setFromCamera(ndc, camera); if (ray.ray.intersectPlane(gp, hit)) { tgt.x = hit.x; tgt.z = hit.z; } }
+    const fr = barking ? CFG.BFLEE : CFG.FLEE, spd = barking ? CFG.BARK : CFG.DOG;
+    const ex = tgt.x - dog.x, ez = tgt.z - dog.z, ed = Math.hypot(ex, ez);
+    if (ed > 0.05) { const s = Math.min(ed, spd * dt); dog.x += ex / ed * s; dog.z += ez / ed * s; dog.ang = Math.atan2(ez, ex); }
+    resolve(dog, 0.6);
+
+    if (!levelEnding) {
+      updGoats(dt, fr);
+      stormX += (0.42 + 0.03 * (level - 1)) * dt;
+      if (Math.random() < dt * 4) burst(stormX - 0.5, rnd(-12, 12), 2, mDebris[1], 1.5, 0.5);
+      if (stormX >= CFG.STORM_END || !goats.some(g => g.s === 0)) endLevel();
+    } else {
+      endT -= dt;
+      if (endT <= 0) startLevel(level + 1);
+    }
+
+    dog.mesh.position.set(dog.x, 0, dog.z);
+    dog.mesh.rotation.y = -dog.ang;
+    dHead.position.y = 0.7 + (barking ? Math.abs(Math.sin(T * 20)) * 0.15 : 0);
+    dRing.scale.setScalar(fr);
+    dRing.material.color.set(barking ? '#ffcf5a' : '#ffffff');
+    hud();
+  }
+
+  stormFront.position.set(stormX - 2, 6, 0); stormFront.scale.set(4, 12, 70);
+  stormDust.position.set((stormX - 40) / 2, 1.5, 0); stormDust.scale.set(stormX + 40, 3, 60);
+
+  const s = shake * 0.8;
+  camera.position.set(CAM.x + rnd(-s, s), CAM.y + rnd(-s, s), CAM.z);
+  camera.lookAt(0, 0, 0);
+}
+
+// ---------- input ----------
+addEventListener('pointermove', e => { ndc.set(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2); haveMouse = true; });
+addEventListener('pointerdown', () => {
+  if (gameOver) { if (performance.now() - overAt > 600) startGame(); return; }
+  barking = true; shake = Math.max(shake, 0.3);
+  popup(dog.x, 1.6, dog.z, 'WOOF', '#ffe08a');
+  blip(330, 0.15, 'triangle', 260);
+});
+const stopBark = () => { barking = false; };
+addEventListener('pointerup', stopBark);
+addEventListener('pointercancel', stopBark);
+addEventListener('keydown', e => {
+  if ((e.key === 'r' || e.key === 'R') && gameOver && performance.now() - overAt > 600) startGame();
+});
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- loop (never awaits; dt clamped; errors logged so the loop keeps running) ----------
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+  last = now;
+  try { step(dt); } catch (e) { console.error(e); }
+  renderer.render(scene, camera);
+}
+startGame();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

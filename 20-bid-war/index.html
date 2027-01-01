@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bid War</title>
+<style>
+html,body{margin:0;height:100%;background:#07090c;display:flex;align-items:center;justify-content:center;overflow:hidden}
+canvas{width:min(100vw,calc(100vh*900/540));height:auto;touch-action:none;cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="c" width="900" height="540"></canvas>
+<script>
+"use strict";
+requestAnimationFrame(frame);
+
+const W = 900, H = 540, TOTAL = 10, START_CASH = 1000, AI_CASH = 2000, TIMER = 3, LOT_MAX = 14;
+const FEE_SELL = 0.1, FEE_WIN = 0.2, START_PRICE = 100, TAU = Math.PI * 2;
+const cv = document.getElementById("c"), g = cv.getContext("2d");
+const TIERS = [["CONFIDENTIAL", "#4a90e2", 300, 700], ["SECRET", "#e08a2e", 800, 1500], ["TOP SECRET", "#e03e3e", 1600, 3000], ["EYES ONLY", "#b04ae0", 3000, 5000]];
+const WORDS = ["CABLE", "SOURCE", "MEMO", "WIRE", "OFFSHORE", "DOSSIER", "SHIPMENT", "LEDGER", "ACCOUNT", "CHANNEL", "BRIEF", "PAYMENT", "ROUTE", "VENDOR", "BUNKER", "ENVOY", "DRAFT", "SIGNED"];
+const BIDDERS = [{ n: "VEX", p: "cautious", col: "#6fb7a8" }, { n: "RAZ", p: "aggressive", col: "#e07a5f" }, { n: "MOLE", p: "bluffer", col: "#d4b84a" }];
+const BUTTONS = {
+  p100: { x: 480, y: 372, w: 100, h: 34, t: "+100" },
+  p500: { x: 590, y: 372, w: 100, h: 34, t: "+500" },
+  sell: { x: 700, y: 372, w: 70, h: 34, t: "SELL" },
+  bid: { x: 780, y: 372, w: 70, h: 34, t: "BID" },
+  track: { x: 480, y: 426, w: 370, h: 22 }
+};
+
+const rnd = n => Math.floor(Math.random() * n);
+const rr = (a, b) => a + Math.random() * (b - a);
+const pick = a => a[rnd(a.length)];
+const fmt = n => "$" + Math.round(n).toLocaleString("en-US");
+const hit = (b, p) => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h;
+
+let phase = "bid", idx = 0, cash = 0, inv = [], lot = null, nextLot = null, ai = [];
+let resT = 0, msg = "", msgCol = "#ddd", consignedRound = false, sfrac = 0, drag = false;
+let shake = 0, hitstop = 0, parts = [], pops = [], T = 0, last = performance.now();
+let AC = null, best = loadBest();
+
+function loadBest() { try { return Number(localStorage.getItem("bidwar-best")) || 0; } catch (e) { return 0; } }
+function saveBest() {
+  const s = netWorth();
+  if (s > best) { best = s; try { localStorage.setItem("bidwar-best", String(s)); } catch (e) {} }
+}
+
+function makeFile() {
+  const t = pick(TIERS), v = Math.round(rr(t[2], t[3]) / 10) * 10, s = String(v), mi = rnd(s.length);
+  const order = [0, 1, 2, 3, 4].sort(() => Math.random() - 0.5);
+  const lines = [0, 1, 2, 3, 4].map(i => ({ show: order.indexOf(i) < 3, toks: [0, 1, 2, 3].map(() => ({ w: pick(WORDS), r: Math.random() < 0.4 })) }));
+  return { tier: t, value: v, masked: s.slice(0, mi) + "?" + s.slice(mi + 1), lines, id: "WL-" + (1000 + rnd(9000)) };
+}
+function makeLot(file, own) { return { file, own, price: START_PRICE, leader: -1, timer: TIMER, age: 0 }; }
+
+function beginLot() {
+  consignedRound = false; phase = "bid";
+  ai.forEach(b => {
+    const kn = Math.random(), est = lot.file.value * (1 + (1 - kn) * rr(-0.5, 0.5));
+    b.fake = b.p === "bluffer" && Math.random() < 0.4;          // bluffer sometimes fakes its tell
+    b.lean = b.fake ? kn < 0.5 : kn >= 0.5;                      // leaning in = knows it, sweating = guessing
+    b.max = b.p === "cautious" ? est * 0.85 : b.p === "aggressive" ? est * 1.25 : est * rr(0.9, 1.5);
+    b.step = b.p === "bluffer" && Math.random() < 0.5 ? 200 : 100;
+    b.iv = b.p === "cautious" ? rr(1.8, 2.6) : b.p === "aggressive" ? rr(0.4, 0.9) : rr(0.7, 1.4);
+    b.cool = rr(0.3, 1.0); b.out = false; b.last = 0;
+  });
+}
+
+function placeBid(who, amt) {
+  const prev = lot.price, big = amt - prev >= 500 || amt >= 1000;
+  lot.price = amt; lot.leader = who; lot.timer = TIMER;
+  const you = who === 3, x = you ? 700 : 470 + who * 132 + 63, y = you ? 300 : 150;
+  const col = you ? "#7ee787" : ai[who].col;
+  if (you) blip(880, 0.08, "square");
+  else { ai[who].last = amt; blip(330 + who * 90, 0.07, "triangle"); }
+  pops.push({ x, y, t: (you ? "YOU" : ai[who].n) + " +" + (amt - prev), col, life: 1 });
+  burst(x, y, col, big ? 30 : 8);
+  if (big) { shake = 10; hitstop = 0.05; blip(220, 0.15, "sawtooth"); }
+}
+
+function aiTick(dt) {
+  ai.forEach((b, i) => {
+    if (b.out || lot.leader === i) return;
+    b.cool -= dt;
+    if (b.cool > 0) return;
+    const nx = lot.price + (lot.price + b.step > b.max ? 100 : b.step);
+    if (nx > b.max || nx > b.cash) { b.out = true; return; }
+    b.cool = b.iv;
+    placeBid(i, nx);
+  });
+}
+
+function bidYou(amt) {
+  if (phase !== "bid" || amt <= lot.price) return;
+  const cap = lot.own ? cash / FEE_WIN : cash;
+  if (amt > cap) { blip(140, 0.12, "sawtooth"); flash("NOT ENOUGH CASH"); return; }
+  placeBid(3, amt);
+}
+
+function sliderRange() {
+  const lo = lot.price + 100, cap = lot.own ? cash / FEE_WIN : cash;
+  return { lo, hi: Math.max(lo, Math.floor(cap / 50) * 50) };
+}
+function sliderAmt() {
+  const r = sliderRange();
+  return Math.min(r.hi, Math.max(r.lo, Math.round((r.lo + sfrac * (r.hi - r.lo)) / 50) * 50));
+}
+function setSlider(p) { sfrac = Math.max(0, Math.min(1, (p.x - 480) / 370)); }
+
+function consign() {
+  if (phase === "over") return;
+  if (!nextLot) return flash("NO LOT LEFT TO SELL INTO");
+  if (consignedRound) return flash("ALREADY CONSIGNED THIS ROUND");
+  if (!inv.length) return flash("NO FILES TO CONSIGN");
+  const f = inv.shift();
+  nextLot = makeLot(f, true); consignedRound = true;
+  blip(520, 0.1, "triangle");
+  flash("CONSIGNED " + f.id + " TO NEXT LOT");
+}
+
+function resolve() {
+  const L = lot;
+  phase = "result"; resT = 1.8;
+  if (L.leader < 0) {
+    if (L.own) inv.push(L.file);
+    msg = L.own ? "NO BIDS - FILE RETURNED" : "LOT UNSOLD"; msgCol = "#888";
+    blip(180, 0.3, "sine");
+  } else if (L.leader === 3) {
+    inv.push(L.file);
+    if (L.own) { const fee = Math.round(L.price * FEE_WIN); cash -= fee; msg = "WON BACK YOUR FILE - FEE " + fmt(fee); msgCol = "#ffd866"; }
+    else { cash -= L.price; msg = "YOU WON " + L.file.id + " FOR " + fmt(L.price); msgCol = "#7ee787"; }
+    if (L.price >= 500) { hitstop = 0.05; shake = 12; }
+    burst(700, 300, "#7ee787", 40);
+    blip(523, 0.12, "square"); setTimeout(() => blip(784, 0.18, "square"), 90);
+  } else {
+    const b = ai[L.leader]; b.cash -= L.price;
+    if (L.own) { const got = Math.round(L.price * (1 - FEE_SELL)); cash += got; msg = "SOLD TO " + b.n + " FOR " + fmt(L.price) + " (+" + fmt(got) + ")"; }
+    else msg = b.n + " TOOK " + L.file.id + " FOR " + fmt(L.price);
+    msgCol = b.col; blip(150, 0.25, "sawtooth");
+  }
+}
+
+function netWorth() {
+  let n = cash + inv.reduce((s, f) => s + f.value, 0);
+  if (phase === "bid" && lot && lot.own) n += lot.file.value;
+  if (nextLot && nextLot.own) n += nextLot.file.value;
+  return n;
+}
+
+function update(dt) {
+  if (phase === "bid") {
+    lot.age += dt; lot.timer -= dt;
+    aiTick(dt);
+    if (lot.timer <= 0 || lot.age >= LOT_MAX) resolve();
+  } else if (phase === "result") {
+    resT -= dt;
+    if (resT <= 0) {
+      if (idx + 1 >= TOTAL) { phase = "over"; saveBest(); }
+      else {
+        idx++; lot = nextLot;
+        nextLot = idx + 1 < TOTAL ? makeLot(makeFile(), false) : null;
+        beginLot();
+      }
+    }
+  }
+  ai.forEach(b => { b.anim += ((b.lean ? 1 : 0) - b.anim) * Math.min(1, dt * 5); });
+}
+
+function startGame() {
+  cash = START_CASH; inv = [makeFile()]; idx = 0; parts = []; pops = []; shake = 0; hitstop = 0; sfrac = 0;
+  ai = BIDDERS.map(b => Object.assign({ cash: AI_CASH, anim: 0 }, b));
+  lot = makeLot(makeFile(), false);
+  nextLot = makeLot(makeFile(), false);
+  beginLot();
+}
+
+function burst(x, y, col, n) {
+  for (let i = 0; i < n; i++) parts.push({ x, y, vx: rr(-220, 220), vy: rr(-300, -60), life: rr(0.4, 0.9), col });
+}
+function flash(t) { pops.push({ x: 700, y: 250, t, col: "#ffd866", life: 1.2 }); blip(160, 0.08, "square"); }
+function updFx(dt) {
+  parts.forEach(p => { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 600 * dt; p.life -= dt; });
+  parts = parts.filter(p => p.life > 0);
+  pops.forEach(p => { p.y -= 40 * dt; p.life -= dt; });
+  pops = pops.filter(p => p.life > 0);
+  shake = Math.max(0, shake - dt * 30);
+}
+
+function unlockAudio() {
+  try {
+    if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+    if (AC.state === "suspended") AC.resume();
+  } catch (e) {}
+}
+function blip(f, d, ty) {
+  try {
+    if (!AC) return;
+    const o = AC.createOscillator(), q = AC.createGain(), t = AC.currentTime;
+    o.type = ty || "square"; o.frequency.setValueAtTime(f, t);
+    q.gain.setValueAtTime(0.06, t); q.gain.exponentialRampToValueAtTime(0.0001, t + d);
+    o.connect(q); q.connect(AC.destination); o.start(t); o.stop(t + d);
+  } catch (e) {}
+}
+
+function text(s, x, y, size, col, align, weight, fam) {
+  g.font = (weight || "") + " " + size + "px " + (fam || "Arial, sans-serif");
+  g.fillStyle = col; g.textAlign = align || "left"; g.fillText(s, x, y);
+}
+
+function drawHeader() {
+  text("BID WAR", 30, 36, 24, "#e8e8e8", "left", "bold");
+  text("LOT " + (idx + 1) + " / " + TOTAL, 450, 36, 18, "#aaa", "center", "bold");
+  text("CASH " + fmt(cash) + "   NET " + fmt(netWorth()) + "   BEST " + fmt(best), 870, 36, 15, "#7ee787", "right");
+  g.fillStyle = "#222"; g.fillRect(30, 50, 840, 1);
+}
+
+function drawDoc() {
+  const f = lot.file;
+  g.fillStyle = "#e9e3cf"; g.fillRect(30, 62, 400, 358);
+  text("LEAKED FILE " + f.id, 46, 88, 14, "#333", "left", "bold", "monospace");
+  g.save(); g.translate(310, 120); g.rotate(-0.12);
+  g.strokeStyle = f.tier[1]; g.lineWidth = 4; g.strokeRect(-95, -24, 190, 48);
+  text(f.tier[0], 0, 8, 20, f.tier[1], "center", "bold");
+  g.restore();
+  f.lines.forEach((ln, i) => {
+    const y = 158 + i * 40;
+    if (!ln.show) { g.fillStyle = "#111"; g.fillRect(46, y - 14, 360, 18); return; }
+    let x = 46;
+    ln.toks.forEach(t => {
+      const w = t.w.length * 9.6;
+      if (t.r) { g.fillStyle = "#111"; g.fillRect(x, y - 14, w, 18); }
+      else text(t.w, x, y, 15, "#222", "left", "", "monospace");
+      x += w + 6;
+    });
+  });
+  text("PARTIAL FIGURE", 46, 376, 12, "#555", "left", "", "monospace");
+  text("$" + f.masked, 46, 406, 30, "#111", "left", "bold", "monospace");
+}
+
+function drawBidders() {
+  ai.forEach((b, i) => {
+    const x = 470 + i * 132, y = 62, w = 126, h = 168, cx = x + 63, cy = 132, lean = b.anim;
+    g.fillStyle = lot.leader === i ? "#2a2410" : "#15181d"; g.fillRect(x, y, w, h);
+    g.strokeStyle = lot.leader === i ? "#ffd866" : "#2a2f36"; g.lineWidth = 2; g.strokeRect(x, y, w, h);
+    text(b.n, cx, 84, 16, "#eee", "center", "bold");
+    text(b.p.toUpperCase(), cx, 100, 10, "#888", "center");
+    g.save(); g.translate(cx - lean * 8, cy + lean * 3); g.rotate(-lean * 0.25);
+    g.fillStyle = b.col; g.beginPath(); g.arc(0, 0, 30, 0, TAU); g.fill();
+    g.fillStyle = "#111"; g.beginPath();
+    g.arc(-10 - lean * 3, -6, 4, 0, TAU); g.arc(10 - lean * 3, -6, 4, 0, TAU); g.fill();
+    g.strokeStyle = "#111"; g.lineWidth = 2; g.beginPath();
+    g.moveTo(-10, 12); g.quadraticCurveTo(0, 12 - (1 - lean) * 6, 10, 12); g.stroke();
+    g.restore();
+    if (lean < 0.5) {                                   // sweating tell
+      g.globalAlpha = 1 - lean; g.fillStyle = "#7fd4ff";
+      for (let k = 0; k < 2; k++) {
+        const dy = (T * 40 + k * 20) % 40;
+        g.beginPath(); g.arc(cx + 24 + k * 8, cy - 20 + dy, 3, 0, TAU); g.fill();
+      }
+      g.globalAlpha = 1;
+    }
+    text(b.last ? "last " + fmt(b.last) : "no bid yet", cx, 200, 12, "#aaa", "center");
+    text(b.out ? "OUT" : "IN", cx, 220, 12, b.out ? "#ff7b72" : "#7ee787", "center", "bold");
+  });
+}
+
+function drawBtn(b, on) {
+  g.fillStyle = on ? "#2d3a2f" : "#1a1c20"; g.fillRect(b.x, b.y, b.w, b.h);
+  g.strokeStyle = on ? "#7ee787" : "#333"; g.lineWidth = 2; g.strokeRect(b.x, b.y, b.w, b.h);
+  text(b.t, b.x + b.w / 2, b.y + 23, 17, on ? "#eee" : "#555", "center", "bold");
+}
+
+function drawControls() {
+  const L = lot, sr = sliderRange(), amt = sliderAmt(), cap = L.own ? cash / FEE_WIN : cash, live = phase === "bid";
+  text("LOT " + (idx + 1) + " - " + (L.own ? "YOUR CONSIGNMENT" : "HOUSE LOT"), 480, 262, 13, L.own ? "#ffd866" : "#888", "left", "bold");
+  text(fmt(L.price), 480, 306, 38, L.leader === 3 ? "#7ee787" : L.leader >= 0 ? ai[L.leader].col : "#eee", "left", "bold");
+  text("LEADER: " + (L.leader === 3 ? "YOU" : L.leader >= 0 ? ai[L.leader].n : "NO BIDS"), 480, 326, 13, "#aaa");
+  const tf = Math.max(0, Math.min(1, L.timer / TIMER));
+  g.fillStyle = "#1e2228"; g.fillRect(480, 336, 370, 8);
+  g.fillStyle = tf < 0.33 ? "#e03e3e" : "#e8c547"; g.fillRect(480, 336, 370 * tf, 8);
+  drawBtn(BUTTONS.p100, live && L.price + 100 <= cap);
+  drawBtn(BUTTONS.p500, live && L.price + 500 <= cap);
+  drawBtn(BUTTONS.sell, live && !consignedRound && !!nextLot && inv.length > 0);
+  drawBtn(BUTTONS.bid, live && sr.lo <= cap);
+  text("SLIDER: " + fmt(amt), 480, 420, 13, "#aaa");
+  g.fillStyle = "#1e2228"; g.fillRect(480, 436, 370, 6);
+  g.fillStyle = "#7ee787"; g.fillRect(480, 436, sfrac * 370, 6);
+  g.fillStyle = "#eee"; g.beginPath(); g.arc(480 + sfrac * 370, 439, 9, 0, TAU); g.fill();
+}
+
+function drawInv() {
+  text("FILES OWNED: " + inv.length, 30, 458, 13, "#aaa", "left", "bold");
+  inv.slice(0, 6).forEach((f, i) => text(f.id + " " + fmt(f.value), 30 + (i % 3) * 136, 478 + Math.floor(i / 3) * 18, 13, "#ddd"));
+  if (msg) text(msg, 470, 478, 15, msgCol, "left", "bold");
+  text("1 / 2 = +100 / +500 · drag slider + BID · S = consign a file to next lot · R = restart", 30, 522, 13, "#666");
+}
+
+function drawOver() {
+  g.fillStyle = "rgba(0,0,0,0.78)"; g.fillRect(0, 0, W, H);
+  text("AUCTION CLOSED", W / 2, 200, 40, "#e8e8e8", "center", "bold");
+  text("NET WORTH " + fmt(netWorth()), W / 2, 260, 26, "#7ee787", "center", "bold");
+  text("BEST " + fmt(best), W / 2, 300, 20, "#ffd866", "center");
+  text("Click or press R to run the auction again", W / 2, 360, 16, "#aaa", "center");
+}
+
+function draw() {
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.fillStyle = "#0b0d10"; g.fillRect(0, 0, W, H);
+  g.save();
+  if (shake > 0) g.translate(rr(-shake, shake), rr(-shake, shake));
+  drawHeader(); drawDoc(); drawBidders(); drawControls(); drawInv();
+  parts.forEach(p => { g.globalAlpha = Math.max(0, Math.min(1, p.life * 2)); g.fillStyle = p.col; g.fillRect(p.x, p.y, 4, 4); });
+  g.globalAlpha = 1;
+  pops.forEach(p => { g.globalAlpha = Math.min(1, p.life * 1.5); text(p.t, p.x, p.y, 16, p.col, "center", "bold"); });
+  g.globalAlpha = 1;
+  g.restore();
+  if (phase === "over") drawOver();
+}
+
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+cv.addEventListener("pointerdown", e => {
+  unlockAudio();
+  const p = pos(e);
+  if (phase === "over") return startGame();
+  if (hit(BUTTONS.p100, p)) bidYou(lot.price + 100);
+  else if (hit(BUTTONS.p500, p)) bidYou(lot.price + 500);
+  else if (hit(BUTTONS.sell, p)) consign();
+  else if (hit(BUTTONS.bid, p)) bidYou(sliderAmt());
+  else if (hit(BUTTONS.track, p)) { drag = true; setSlider(p); }
+});
+cv.addEventListener("pointermove", e => { if (drag) setSlider(pos(e)); });
+addEventListener("pointerup", () => { drag = false; });
+addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  unlockAudio();
+  if (k === "r") return startGame();
+  if (phase === "over") return;
+  if (k === "1") bidYou(lot.price + 100);
+  else if (k === "2") bidYou(lot.price + 500);
+  else if (k === "s") consign();
+  else if (k === "b" || k === " ") { e.preventDefault(); bidYou(sliderAmt()); }
+  else if (k === "arrowright") sfrac = Math.min(1, sfrac + 0.05);
+  else if (k === "arrowleft") sfrac = Math.max(0, sfrac - 0.05);
+});
+
+function frame(t) {
+  requestAnimationFrame(frame);
+  try {
+    const dt = Math.min(0.05, Math.max(0, (t - last) / 1000));
+    last = t; T += dt;
+    updFx(dt);
+    if (hitstop > 0) hitstop -= dt; else update(dt);
+    draw();
+  } catch (e) { console.error(e); }
+}
+
+startGame();
+</script>
+</body>
+</html>
