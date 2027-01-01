@@ -1,0 +1,836 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DOORMAN</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:Georgia,'Times New Roman',serif;color:#eee;user-select:none}
+#c{position:fixed;inset:0;width:100%;height:100%;display:block}
+.hud{position:fixed;color:#e8e0d0;text-shadow:0 1px 3px #000;pointer-events:none;z-index:5}
+#tl{top:12px;left:14px;width:320px}
+#objective{font-size:18px;margin-top:4px}
+#bar{height:8px;background:#333;margin-top:6px;border:1px solid #777}
+#barin{height:100%;width:0;background:#d9a441}
+#hp{bottom:16px;left:14px;width:220px;font-size:14px}
+#hpbar{height:10px;background:#400;border:1px solid #888;margin-top:4px}
+#hpin{height:100%;width:100%;background:#b22}
+#tr{top:12px;right:14px;text-align:right;font-size:14px}
+#arrow{position:fixed;top:12px;left:50%;margin-left:-14px;width:28px;height:28px;z-index:5;pointer-events:none;font-size:24px;line-height:28px;text-align:center;color:#ff8a6a;text-shadow:0 0 6px #000}
+#cross{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:6px;height:6px;border-radius:50%;background:#fff;z-index:5;pointer-events:none;box-shadow:0 0 2px #000}
+#ring{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:36px;height:36px;border-radius:50%;z-index:5;pointer-events:none;display:none;background:conic-gradient(#ffd84a calc(var(--p,0)*1%),transparent 0);-webkit-mask:radial-gradient(farthest-side,transparent 74%,#000 76%);mask:radial-gradient(farthest-side,transparent 74%,#000 76%)}
+#dmg{position:fixed;inset:0;z-index:4;pointer-events:none;background:radial-gradient(transparent 55%,rgba(180,0,0,.75));opacity:0;transition:opacity .3s}
+#fade{position:fixed;inset:0;z-index:7;pointer-events:none;background:#000;opacity:0;transition:opacity .15s}
+#popups{position:fixed;left:50%;top:38%;width:0;height:0;z-index:6;pointer-events:none}
+.pop{position:absolute;top:0;white-space:nowrap;font-weight:bold;font-size:22px;color:#ffd84a;text-shadow:0 2px 4px #000;animation:pop 1s ease-out forwards}
+@keyframes pop{0%{opacity:1;transform:translate(-50%,0)}100%{opacity:0;transform:translate(-50%,-60px)}}
+.ov{position:fixed;inset:0;z-index:10;display:none;flex-direction:column;align-items:center;justify-content:center;background:rgba(0,0,0,.72);text-align:center;padding:20px;box-sizing:border-box}
+.ov.on{display:flex}
+.ov h1{font-size:44px;margin:0 0 14px;letter-spacing:2px;color:#e7c873}
+.ov p{font-size:20px;margin:8px 0;max-width:760px;line-height:1.4}
+.ov .sub{color:#aaa;font-size:16px}
+</style>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.185.0/build/three.module.js"}}</script>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="tl" class="hud"><div id="floorline"></div><div id="objective"></div><div id="bar"><div id="barin"></div></div><div id="enleft" style="margin-top:6px;font-size:15px"></div><div id="hint" style="margin-top:6px;font-size:14px;opacity:.8"></div></div>
+<div id="tr" class="hud"><div id="clock">0:00</div><div id="score" style="font-size:16px"></div></div>
+<div id="hp" class="hud">HP <span id="hpnum">100</span><div id="hpbar"><div id="hpin"></div></div></div>
+<div id="arrow" class="hud">&#9650;</div>
+<div id="cross"></div><div id="ring"></div>
+<div id="dmg"></div><div id="fade"></div>
+<div id="popups"></div>
+<div id="ov-title" class="ov on"><h1>DOORMAN</h1><p>click any door you look at to slam it or blast it open. Right-click to lock.</p><p class="sub">Click / Space to start</p></div>
+<div id="ov-pause" class="ov"><h1>Paused</h1><p class="sub">click to resume</p></div>
+<div id="ov-end" class="ov"><h1>THE ROOF</h1><p>You reached the roof.</p><p id="endstats"></p><p class="sub">R to replay</p></div>
+<script type="module">
+import * as THREE from 'three';
+
+const $ = id => document.getElementById(id);
+const show = id => $(id).classList.add('on');
+const hide = id => $(id).classList.remove('on');
+const txt = (id, v) => { const el = $(id), s = String(v); if (el.textContent !== s) el.textContent = s; };
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const fmt = t => Math.floor(t / 60) + ':' + String(Math.floor(t % 60)).padStart(2, '0');
+
+const cv = $('c');
+const renderer = new THREE.WebGLRenderer({ canvas: cv, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x07070a);
+scene.fog = new THREE.Fog(0x07070a, 14, 40);
+const cam = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.05, 80);
+cam.rotation.order = 'YXZ';
+scene.add(new THREE.AmbientLight(0x9090a8, 1.8));
+for (const z of [-22, -8, 6, 20]) {
+  const l = new THREE.PointLight(0xffb060, 14, 16, 1.6);
+  l.position.set(0, 2.6, z); scene.add(l);
+}
+const W = new THREE.Group(); scene.add(W);
+const raycaster = new THREE.Raycaster(); raycaster.far = 25;
+
+// ---------- static data ----------
+const CZ = [-31, -25, -15, -5, 5, 15, 25, 31];   // corridor graph nodes (z)
+const RZ = [-25, -15, -5, 5, 15, 25];            // room centres along z (rooms 0-5 left, 6-11 right)
+const OPEN_A = 1.745;                            // 100 degrees
+const FLOORS = [null,
+  { name: 'Lobby', carpet: 0x6a2626, hint: 'Slam the thugs with doors. Crunch them.', q: { thug: 9 } },
+  { name: 'Corridors', carpet: 0x7d7259, hint: 'Gunmen shoot down the corridor. Shut doors to block them.', q: { thug: 6, gunman: 4 } },
+  { name: 'Kennels', carpet: 0x3f5040, hint: 'Kennel doors release dogs. They bite anyone nearby.', q: { thug: 5, gunman: 4 }, kennel: [2, 7, 10] },
+  { name: 'Boiler Level', carpet: 0x4a3222, hint: 'Boiler doors blow steam. The elevator hides a shaft.', q: { thug: 5, gunman: 3, brute: 2 }, boiler: [1, 8], elev: [4] },
+  { name: 'Penthouse', carpet: 0x2a2f4a, hint: 'The boss turns his steel shield. Slam him from behind.', q: { thug: 6, gunman: 3, brute: 1 }, boss: true },
+];
+const STATS = {
+  thug: { hp: 2, spd: 2.4, run: 3.6, rng: 1.5, dmg: 15, wind: 0.5, cd: 1.3, col: 0x8a2c2c },
+  gunman: { hp: 2, spd: 2.2, rng: 12, dmg: 20, aim: 0.8, cd: 2, col: 0x3d4f66 },
+  brute: { hp: 1, spd: 1.9, rng: 1.8, dmg: 22, wind: 0.7, cd: 1.6, col: 0x5a3a6a },
+  boss: { hp: 3, spd: 1.5, rng: 2.2, dmg: 30, wind: 0.9, cd: 1.8, col: 0x2b2b33 },
+  dog: { hp: 1, spd: 6.5, col: 0x6b4a2a },
+};
+const DCOL = { normal: 0xb07a40, kennel: 0x9a8040, boiler: 0xc04a30, elev: 0xc0c4cc, boss: 0x7088aa };
+
+// ---------- state ----------
+const G = window.G = {
+  mode: 'title', floor: 1, hp: 100, lastHurt: -99, hurtT: -9, time: 0, score: 0, combo: 0, comboT: 0,
+  slams: 0, crunches: 0, doorsUsed: 0, kills: 0, total: 0, noKillT: 0, queue: [], spawnT: 1,
+  exitOpen: false, exitMat: null, shake: 0, hitstop: 0, deadT: 0, lockedOnce: false, aim: null,
+  doors: [], rooms: [], enemies: [], steams: [], parts: [],
+};
+const P = { x: 0, z: -27, vx: 0, vz: 0, yaw: Math.PI, pitch: 0 }; window.P = P;
+const keys = {};
+const COL = [];   // static AABB colliders
+const pick = [];  // raycast targets: walls and door panels
+
+// ---------- audio ----------
+let AC = null, master = null, nbuf = null;
+function initAudio() {
+  if (AC) return;
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    master = AC.createGain(); master.gain.value = 0.5; master.connect(AC.destination);
+    nbuf = AC.createBuffer(1, AC.sampleRate, AC.sampleRate);
+    const d = nbuf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  } catch (e) { AC = null; }
+}
+function tone(f1, f2, dur, type, vol, delay = 0) {
+  if (!AC) return;
+  const t = AC.currentTime + delay, o = AC.createOscillator(), g = AC.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(f1, t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(20, f2), t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t + dur + 0.05);
+}
+function noise(dur, vol, cut, delay = 0) {
+  if (!AC) return;
+  const t = AC.currentTime + delay, s = AC.createBufferSource(), f = AC.createBiquadFilter(), g = AC.createGain();
+  s.buffer = nbuf; f.type = 'lowpass'; f.frequency.value = cut;
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  s.connect(f); f.connect(g); g.connect(master); s.start(t); s.stop(t + dur + 0.05);
+}
+const SFX = {
+  slam() { tone(140, 40, 0.35, 'sine', 0.9); noise(0.3, 0.9, 900); tone(260, 60, 0.18, 'triangle', 0.35, 0.04); },
+  blast() { noise(0.35, 1.0, 1800); tone(90, 220, 0.28, 'sawtooth', 0.35); },
+  crunch(p = 1) { noise(0.2, 1.0, 700); tone(220 * p, 50, 0.32, 'sawtooth', 0.45); },
+  kick() { tone(110, 40, 0.18, 'square', 0.5); noise(0.08, 0.5, 400); },
+  gun() { noise(0.14, 0.7, 3000); tone(600, 120, 0.08, 'square', 0.15); },
+  punch() { tone(200, 60, 0.15, 'square', 0.4); },
+  hurt() { tone(330, 120, 0.15, 'square', 0.3); },
+  bark() { tone(720, 300, 0.12, 'square', 0.18); tone(600, 250, 0.1, 'square', 0.15, 0.14); },
+  steam() { noise(2.8, 0.35, 2600); },
+  ui() { tone(660, 990, 0.1, 'sine', 0.2); },
+  death() { tone(220, 40, 0.6, 'sawtooth', 0.35); },
+};
+function sfx(n, ...a) { try { SFX[n](...a); } catch (e) { /* audio optional */ } }
+
+// ---------- feedback helpers ----------
+function popup(t, col) {
+  const el = document.createElement('div');
+  el.className = 'pop'; el.textContent = t;
+  el.style.left = rnd(-90, 90) + 'px';
+  if (col) el.style.color = col;
+  $('popups').appendChild(el);
+  setTimeout(() => el.remove(), 1000);
+}
+const PGEO = new THREE.BoxGeometry(0.12, 0.12, 0.12);
+const PMAT = {};
+function puff(x, y, z, col, n, spd = 2) {
+  if (G.parts.length > 260) return;
+  const m = PMAT[col] || (PMAT[col] = new THREE.MeshBasicMaterial({ color: col }));
+  for (let i = 0; i < n; i++) {
+    const p = new THREE.Mesh(PGEO, m);
+    p.userData.p = true; p.position.set(x, y, z); W.add(p);
+    G.parts.push({ m: p, vx: rnd(-1, 1) * spd, vy: rnd(0, 1) * spd, vz: rnd(-1, 1) * spd, life: rnd(0.4, 0.9) });
+  }
+}
+
+// ---------- level building ----------
+function clearW() {
+  W.traverse(c => { if (c.userData.p) return; if (c.geometry) c.geometry.dispose(); if (c.material) c.material.dispose(); });
+  W.clear(); pick.length = 0; COL.length = 0;
+  G.parts = []; G.steams = []; G.doors = []; G.rooms = []; G.enemies = [];
+}
+function box(w, h, d, col, x, y, z, parent = W) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshLambertMaterial({ color: col }));
+  m.position.set(x, y, z); parent.add(m); return m;
+}
+function wallBox(x0, x1, z0, z1) {
+  pick.push(box(x1 - x0, 3, z1 - z0, 0x3b3632, (x0 + x1) / 2, 1.5, (z0 + z1) / 2));
+  COL.push({ x0, x1, z0, z1 });
+}
+function setAngle(d, a) {
+  d.angle = a;
+  const dx = -d.side * Math.sin(a), dz = Math.cos(a);
+  d.pivot.rotation.y = Math.atan2(-dz, dx);       // local +x maps to the panel direction
+  d.seg.bx = d.hx + 1.65 * dx; d.seg.bz = d.hz + 1.65 * dz;
+}
+function buildFloor(f) {
+  clearW();
+  const cfg = FLOORS[f];
+  G.floor = f; G.exitOpen = false; G.aim = null;
+  P.x = 0; P.z = -27; P.vx = 0; P.vz = 0;
+  box(3, 0.1, 64, cfg.carpet, 0, -0.05, 0);          // corridor floor
+  box(26, 0.1, 64, 0x121214, 0, 3.05, 0);            // ceiling
+  box(26, 0.1, 64, 0x000000, 0, -6, 0);              // dark void under pits
+
+  for (const side of [-1, 1]) {
+    const xa = side * 1.5;
+    let prev = -32;
+    for (const zc of RZ) { wallBox(xa - 0.1, xa + 0.1, prev, zc - 0.6); prev = zc + 0.6; }
+    wallBox(xa - 0.1, xa + 0.1, prev, 32);
+    for (const zb of [-30, -20, -10, 0, 10, 20, 30]) wallBox(Math.min(xa, side * 13), Math.max(xa, side * 13), zb - 0.1, zb + 0.1);
+    wallBox(side * 13 - 0.1, side * 13 + 0.1, -32, 32);
+  }
+  wallBox(-13, 13, -32.1, -31.9);
+  wallBox(-13, 13, 31.9, 32.1);
+
+  for (let r = 0; r < 12; r++) {
+    const side = r < 6 ? -1 : 1, zc = RZ[r % 6];
+    const kind = cfg.kennel?.includes(r) ? 'kennel' : cfg.boiler?.includes(r) ? 'boiler'
+      : cfg.elev?.includes(r) ? 'elev' : (cfg.boss && r === 10) ? 'boss' : 'normal';
+    const rm = { r, side, zc, kind, floor: box(11.5, 0.1, 10, cfg.carpet, side * 7.25, -0.05, zc), pit: false, door: null };
+    G.rooms.push(rm);
+    const hx = side * 1.5, hz = zc - 0.6;
+    const mat = new THREE.MeshLambertMaterial({ color: DCOL[kind], emissive: 0 });
+    const pivot = new THREE.Group(); pivot.position.set(hx, 0, hz); W.add(pivot);
+    const panel = new THREE.Mesh(new THREE.BoxGeometry(1.65, 2.2, 0.08), mat);
+    panel.position.set(0.825, 1.1, 0); pivot.add(panel);
+    const d = { r, side, zc, kind, rm, hx, hz, mat, pivot, open: false, angle: 0, from: 0, to: 0, t: 0, dur: 0.12,
+      anim: false, sweep: false, mode: '', hit: new Set(), nhit: 0, cd: 0, locked: 0, kicks: 0, released: false,
+      seg: { ax: hx, az: hz, bx: hx, bz: hz } };
+    panel.userData.door = d; pick.push(panel);
+    G.doors.push(d); rm.door = d;
+    setAngle(d, 0);
+  }
+
+  // exit stairwell: green pad, ramp, locked until the floor is cleared
+  G.exitMat = new THREE.MeshLambertMaterial({ color: 0x552222, emissive: 0 });
+  const pad = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.06, 2.6), G.exitMat);
+  pad.position.set(0, 0.03, 29.5); W.add(pad);
+  box(2.4, 0.12, 4, 0x4a4a44, 0, 0.3, 26.5).rotation.x = -0.12;
+
+  G.queue = [];
+  for (const [t, n] of Object.entries(cfg.q)) for (let i = 0; i < n; i++) G.queue.push(t);
+  G.queue.sort(() => Math.random() - 0.5);
+  G.total = G.queue.length + (cfg.boss ? 1 : 0);
+  G.kills = 0; G.noKillT = 0; G.spawnT = 1;
+  if (cfg.boss) spawnEnemy('boss', 8, 15);
+}
+
+// ---------- room graph for enemy pathing ----------
+const NODE = n => n < 8 ? [0, CZ[n]] : [(n < 14 ? -1 : 1) * 5, RZ[(n - 8) % 6]];
+const ADJ = Array.from({ length: 20 }, () => []);
+const link = (a, b) => {
+  const [ax, az] = NODE(a), [bx, bz] = NODE(b), w = Math.hypot(ax - bx, az - bz);
+  ADJ[a].push([b, w]); ADJ[b].push([a, w]);
+};
+for (let i = 0; i < 7; i++) link(i, i + 1);
+for (let r = 0; r < 12; r++) link(8 + r, (r % 6) + 1);
+function route(a, b) {
+  const dist = Array(20).fill(Infinity), prev = Array(20).fill(-1), done = Array(20).fill(false);
+  dist[a] = 0;
+  for (;;) {
+    let u = -1;
+    for (let i = 0; i < 20; i++) if (!done[i] && dist[i] < Infinity && (u < 0 || dist[i] < dist[u])) u = i;
+    if (u < 0 || u === b) break;
+    done[u] = true;
+    for (const [v, w] of ADJ[u]) if (dist[u] + w < dist[v]) { dist[v] = dist[u] + w; prev[v] = u; }
+  }
+  const path = [];
+  for (let n = b; n !== a && n >= 0; n = prev[n]) path.unshift(n);
+  return path;
+}
+function zoneOf(x, z) {
+  if (x > -1.5 && x < 1.5) return -1;
+  const k = clamp(Math.floor((z + 30) / 10), 0, 5);
+  return (x < 0 ? 0 : 6) + k;
+}
+function nearestCorr(z) {
+  let b = 0;
+  for (let i = 1; i < 8; i++) if (Math.abs(CZ[i] - z) < Math.abs(CZ[b] - z)) b = i;
+  return b;
+}
+function routeFor(e, pz) {
+  const ez = zoneOf(e.x, e.z);
+  const a = ez >= 0 ? 8 + ez : nearestCorr(e.z);
+  const b = pz >= 0 ? 8 + pz : nearestCorr(P.z);
+  return route(a, b);
+}
+
+// ---------- collision and line of sight ----------
+function pushOut(x, z, r) {
+  for (let it = 0; it < 2; it++) {
+    for (const b of COL) {
+      const cx = clamp(x, b.x0, b.x1), cz = clamp(z, b.z0, b.z1);
+      const dx = x - cx, dz = z - cz, d2 = dx * dx + dz * dz;
+      if (d2 >= r * r) continue;
+      if (d2 > 1e-10) { const d = Math.sqrt(d2); x = cx + dx / d * r; z = cz + dz / d * r; }
+      else {
+        const m = Math.min(x - b.x0, b.x1 - x, z - b.z0, b.z1 - z);
+        if (m === x - b.x0) x = b.x0 - r; else if (m === b.x1 - x) x = b.x1 + r;
+        else if (m === z - b.z0) z = b.z0 - r; else z = b.z1 + r;
+      }
+    }
+    for (const d of G.doors) {
+      const s = d.seg, ux = s.bx - s.ax, uz = s.bz - s.az, L2 = ux * ux + uz * uz, L = Math.sqrt(L2) || 1;
+      const t = clamp(((x - s.ax) * ux + (z - s.az) * uz) / L2, 0, 1);
+      const cx = s.ax + ux * t, cz = s.az + uz * t, dx = x - cx, dz = z - cz, d2 = dx * dx + dz * dz;
+      if (d2 >= r * r) continue;
+      if (d2 > 1e-8) { const dd = Math.sqrt(d2); x = cx + dx / dd * r; z = cz + dz / dd * r; }
+      else { x = cx - uz / L * r; z = cz + ux / L * r; }
+    }
+  }
+  return [x, z];
+}
+const orient = (px, pz, qx, qz, rx, rz) => (qx - px) * (rz - pz) - (qz - pz) * (rx - px);
+function segSeg(ax, az, bx, bz, cx, cz, dx, dz) {
+  const o1 = orient(ax, az, bx, bz, cx, cz), o2 = orient(ax, az, bx, bz, dx, dz);
+  const o3 = orient(cx, cz, dx, dz, ax, az), o4 = orient(cx, cz, dx, dz, bx, bz);
+  return o1 * o2 < 0 && o3 * o4 < 0;
+}
+function segBox(ax, az, bx, bz, b) {
+  let t0 = 0, t1 = 1;
+  const dx = bx - ax, dz = bz - az;
+  const p = [-dx, dx, -dz, dz], q = [ax - b.x0, b.x1 - ax, az - b.z0, b.z1 - az];
+  for (let i = 0; i < 4; i++) {
+    if (p[i] === 0) { if (q[i] < 0) return false; }
+    else {
+      const r = q[i] / p[i];
+      if (p[i] < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+      else { if (r < t0) return false; if (r < t1) t1 = r; }
+    }
+  }
+  return true;
+}
+function clearLine(ax, az, bx, bz) {
+  for (const b of COL) if (segBox(ax, az, bx, bz, b)) return false;
+  for (const d of G.doors) if (segSeg(ax, az, bx, bz, d.seg.ax, d.seg.az, d.seg.bx, d.seg.bz)) return false;
+  return true;
+}
+
+// ---------- entities ----------
+function spawnEnemy(type, x, z, dog = false) {
+  const S = STATS[type], s = type === 'boss' ? 1.9 : type === 'brute' ? 1.35 : 1;
+  const g = new THREE.Group(); g.position.set(x, 0, z); W.add(g);
+  const mat = new THREE.MeshLambertMaterial({ color: S.col, emissive: 0 });
+  let shield = null, laser = null;
+  if (dog) {
+    const b = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.3, 0.75), mat); b.position.y = 0.28; g.add(b);
+    const h = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.26, 0.28), mat); h.position.set(0, 0.42, 0.4); g.add(h);
+  } else {
+    const b = new THREE.Mesh(new THREE.BoxGeometry(0.55 * s, 0.9 * s, 0.35 * s), mat); b.position.y = 0.85 * s; g.add(b);
+    const hd = new THREE.Mesh(new THREE.SphereGeometry(0.2 * s, 10, 8), new THREE.MeshLambertMaterial({ color: 0xd8b89a }));
+    hd.position.y = 1.5 * s; g.add(hd);
+    if (type === 'gunman') {
+      box(0.1, 0.1, 0.5, 0x222222, 0.25, 1.0, 0.3, g);
+      laser = new THREE.Line(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(6), 3)),
+        new THREE.LineBasicMaterial({ color: 0xff2020 }));
+      laser.visible = false; laser.frustumCulled = false; W.add(laser);
+    }
+    if (type === 'boss') shield = box(1.5, 2.0, 0.12, 0x9aa4b0, 0, 1.0 * s, 0.6 * s, g);
+  }
+  const e = { type, dog, S, g, mat, laser, shield, x, z, rx: x, rz: z, hits: 0, maxHits: dog ? 1 : S.hp,
+    ignored: false, down: 0, stun: 0, kb: null, dead: false, deadT: 0, removed: false, wind: 0, cool: 0, aim: 0,
+    kickT: 0, path: [], pi: 0, pathT: 0, stuckT: 0, faceT: 0, life: 25, bite: 0 };
+  G.enemies.push(e);
+  return e;
+}
+function roomPick(minD) {
+  const c = G.rooms.filter(rm => rm.kind === 'normal' && Math.hypot(rm.side * 8 - P.x, rm.zc - P.z) >= minD);
+  return c.length ? c[(Math.random() * c.length) | 0] : null;
+}
+function setLaser(l, x, z, px, pz) {
+  const a = l.geometry.attributes.position;
+  a.setXYZ(0, x, 1.3, z); a.setXYZ(1, px, 1.4, pz); a.needsUpdate = true;
+}
+function makeSteam(zc) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(2.8, 2.6, 2.6), new THREE.MeshLambertMaterial({ color: 0xeeeeee, transparent: true, opacity: 0.4 }));
+  m.position.set(0, 1.3, zc); W.add(m);
+  return { x0: -1.4, x1: 1.4, z0: zc - 1.3, z1: zc + 1.3, t: 3, m };
+}
+
+// ---------- doors ----------
+function onOpen(d) {
+  if (d.kind === 'kennel' && !d.released) {
+    d.released = true;
+    for (let i = 0; i < 2; i++) {
+      const e = spawnEnemy('dog', d.side * 8 + rnd(-1, 1), d.zc + (i ? 1.2 : -1.2), true);
+      e.life = 25;
+    }
+    sfx('bark');
+  }
+  if (d.kind === 'boiler') { G.steams.push(makeSteam(d.zc)); sfx('steam'); }
+  if (d.kind === 'elev') { d.rm.pit = true; d.rm.floor.visible = false; }
+}
+function animate(d, open, swp) {
+  d.open = open; d.anim = true; d.t = 0; d.from = d.angle; d.to = open ? OPEN_A : 0;
+  d.sweep = swp; d.hit.clear(); d.nhit = 0;
+  d.mode = open ? (swp ? 'blast' : 'kick') : 'slam';
+  if (open) {
+    onOpen(d);
+    if (swp) { knockRoomSide(d); puff(d.hx, 1, d.hz + 0.6, 0xb8a890, 12, 3); }
+  } else if (d.kind === 'elev') { d.rm.pit = false; d.rm.floor.visible = true; }
+}
+function toggle(d) {
+  d.cd = 1.5; G.doorsUsed++;
+  if (d.open) { G.slams++; sfx('slam'); animate(d, false, true); }
+  else { sfx('blast'); animate(d, true, true); }
+}
+function kickDoor(d) {
+  d.kicks++; sfx('kick'); puff(d.hx, 1, d.hz + 0.6, 0x9a8a7a, 8, 2);
+  if (d.kicks >= (d.locked > 0 ? 3 : 2)) { d.kicks = 0; d.locked = 0; animate(d, true, false); }
+}
+function knockRoomSide(d) {
+  for (const e of G.enemies) {
+    if (e.dead || e.kb || d.side * e.x <= 1.5) continue;
+    const cx = d.side * 1.5, cz = d.zc, dx = e.x - cx, dz = e.z - cz, L = Math.hypot(dx, dz);
+    if (L > 1.8) continue;
+    const ux = L > 1e-3 ? dx / L : d.side, uz = L > 1e-3 ? dz / L : 0;
+    e.kb = { vx: ux * 11.4, vz: uz * 11.4, t: 0.35, sx: e.x, sz: e.z };
+  }
+}
+function inArc(d, x, z, lo, hi) {
+  const vx = x - d.hx, vz = z - d.hz, r = Math.hypot(vx, vz);
+  if (r < 0.25 || r > 2.0) return false;
+  const th = Math.atan2(-d.side * vx, vz);
+  return th >= lo - 0.08 && th <= hi + 0.08;
+}
+function sweep(d, prev, cur) {
+  const lo = Math.min(prev, cur), hi = Math.max(prev, cur);
+  for (const e of G.enemies) {
+    if (e.dead || d.hit.has(e) || !inArc(d, e.x, e.z, lo, hi)) continue;
+    d.hit.add(e);
+    hitSlam(e, d);
+  }
+  if (!d.hit.has(P) && inArc(d, P.x, P.z, lo, hi)) { d.hit.add(P); hurt(25, 'crushed by a door'); }
+}
+function updDoor(d, dt) {
+  d.cd = Math.max(0, d.cd - dt);
+  if (d.locked > 0) d.locked = Math.max(0, d.locked - dt);
+  if (d.anim) {
+    d.t += dt;
+    const u = Math.min(1, d.t / d.dur), k = 1 + 2.2 * Math.pow(u - 1, 3) + 1.2 * Math.pow(u - 1, 2); // easeOutBack: bounces
+    const prev = d.angle;
+    setAngle(d, d.from + (d.to - d.from) * k);
+    if (d.sweep) sweep(d, prev, d.angle);
+    if (u >= 1) {
+      d.anim = false; d.sweep = false; setAngle(d, d.to);
+      if (d.nhit >= 2) { popup('PERFECT', '#ff5a5a'); G.score += 250; }
+      if (d.mode === 'slam') puff(d.hx, 1, d.hz + 0.6, 0x9a7a5a, 10, 1.5);
+    }
+  }
+  d.mat.emissive.setHex(d.locked > 0 ? 0x0033ff : d === G.aim ? 0x8a6a10 : 0x1a1008);
+}
+function clickDoor(rmb) {
+  const d = G.aim;
+  if (!d || d.cd > 0) return;
+  if (rmb) {
+    if (d.open) toggle(d); else d.cd = 1.5;
+    d.locked = 4; popup('LOCKED', '#5aa8ff'); sfx('ui');
+    return;
+  }
+  if (d.locked > 0) { popup('LOCKED', '#5aa8ff'); return; }
+  toggle(d);
+}
+
+// ---------- player and enemies ----------
+function hurt(n, why) {
+  if (G.mode !== 'play') return;
+  G.hp -= n; G.lastHurt = G.time;
+  if (G.time - G.hurtT > 0.3) {
+    G.hurtT = G.time; $('dmg').style.opacity = 1; setTimeout(() => { $('dmg').style.opacity = 0; }, 140);
+    sfx('hurt');
+  }
+  G.shake = Math.max(G.shake, 0.3);
+  if (G.hp <= 0) die(why);
+}
+function die(why) {
+  G.mode = 'dead'; G.deadT = 0.9; G.hp = 0; G.aim = null;
+  sfx('death'); popup('YOU DIED: ' + why, '#ff6a6a');
+  $('fade').style.opacity = 1;
+}
+function addScore(p) {
+  G.combo++; G.comboT = 2.5; G.score += p * Math.min(G.combo, 5);
+  if (G.combo >= 3) popup('COMBO x' + G.combo, '#ff9a3c');
+}
+function kill(e, word) {
+  if (e.dead) return;
+  e.dead = true; e.deadT = 0.8; e.kb = null;
+  e.g.rotation.x = -1.4; e.g.position.y = 0.3;
+  if (e.laser) e.laser.visible = false;
+  if (!e.dog) { G.kills++; G.noKillT = 0; addScore(200); }
+  if (word) popup(word, '#ffd84a');
+  puff(e.x, 1, e.z, 0x8a1a1a, 16, 3);
+}
+function hitSlam(e, d) {
+  if (e.dead) return false;
+  if (e.type === 'boss') {
+    const fx = Math.sin(e.g.rotation.y), fz = Math.cos(e.g.rotation.y);
+    if ((d.hx - e.x) * fx + (d.hz + 0.6 - e.z) * fz >= 0) {   // door in front: shield blocks
+      popup('CLANG', '#9ad'); sfx('punch'); puff(e.x, 1.2, e.z, 0xc0c8d0, 6, 2);
+      return false;
+    }
+  }
+  if (e.type === 'brute' && !e.ignored) { e.ignored = true; popup('SHOULDER', '#ccc'); sfx('punch'); return false; }
+  e.hits++; d.nhit++; G.crunches++; addScore(100);
+  sfx('crunch', 1 + e.hits * 0.25);
+  puff(e.x, 1.0, e.z, 0x9a7a5a, 24, 4);
+  G.hitstop = 0.07; G.shake = Math.max(G.shake, 0.5);
+  if (e.hits >= e.maxHits) kill(e, e.type === 'boss' ? 'BOSS DOWN!' : 'CRUNCH!');
+  else {
+    popup('CRUNCH', '#ffb347');
+    if (e.type !== 'boss') { e.down = 3; e.g.rotation.x = -Math.PI / 2; e.g.position.y = 0.3; }
+  }
+  return true;
+}
+function teleportNear(e) {
+  const c = G.rooms.filter(rm => rm.kind === 'normal' && Math.hypot(rm.side * 8 - P.x, rm.zc - P.z) < 16);
+  if (c.length) { const rm = c[(Math.random() * c.length) | 0]; e.x = rm.side * 8; e.z = rm.zc; }
+  else { e.x = 0; e.z = clamp(P.z - 8, -29, 29); }
+  e.g.position.x = e.x; e.g.position.z = e.z;
+  e.path = []; e.pathT = 0;
+}
+function moveEnt(e, tx, tz, sp, dt) {
+  const vx = tx - e.x, vz = tz - e.z, l = Math.hypot(vx, vz);
+  if (l < 0.02) return;
+  const st = Math.min(l, sp * dt);
+  [e.x, e.z] = pushOut(e.x + vx / l * st, e.z + vz / l * st, e.dog ? 0.3 : 0.4);
+  e.g.position.x = e.x; e.g.position.z = e.z;
+  if (e.type !== 'boss') e.g.rotation.y = Math.atan2(vx, vz);
+}
+function dogGoal(e, tgt) {
+  const dz = zoneOf(e.x, e.z), tz = zoneOf(tgt.x, tgt.z);
+  if (dz === tz) return [tgt.x, tgt.z];
+  if (dz >= 0) {
+    const rm = G.rooms[dz], ax = rm.side * 2.6;
+    return Math.hypot(ax - e.x, rm.zc - e.z) > 0.5 ? [ax, rm.zc] : [0, rm.zc];
+  }
+  if (tz >= 0 && Math.hypot(e.x, G.rooms[tz].zc - e.z) > 0.6) return [0, G.rooms[tz].zc];
+  return [tgt.x, tgt.z];
+}
+function updDog(e, dt) {
+  e.life -= dt;
+  if (e.life <= 0) { kill(e, ''); return; }
+  let tgt = null, bd = Infinity;
+  const dp = Math.hypot(P.x - e.x, P.z - e.z);
+  if (dp < 8) { tgt = P; bd = dp; }
+  for (const o of G.enemies) {
+    if (o.dog || o.dead) continue;
+    const d = Math.hypot(o.x - e.x, o.z - e.z);
+    if (d < 12 && d < bd) { tgt = o; bd = d; }
+  }
+  if (!tgt) return;
+  const [gx, gz] = dogGoal(e, tgt);
+  moveEnt(e, gx, gz, e.S.spd, dt);
+  if (bd < 1.1) {
+    e.bite -= dt;
+    if (e.bite <= 0) {
+      e.bite = 0.6; sfx('bark');
+      if (tgt === P) hurt(10, 'mauled by a dog'); else kill(tgt, 'MAULED');
+    }
+  }
+}
+function updEnemy(e, dt) {
+  if (e.dead) {
+    e.deadT -= dt;
+    if (e.deadT <= 0 && !e.removed) { e.removed = true; W.remove(e.g); if (e.laser) W.remove(e.laser); }
+    return;
+  }
+  if (e.dog) { updDog(e, dt); return; }
+  e.stuckT += dt;
+  if (e.stuckT >= 8) {
+    e.stuckT = 0;
+    if (Math.hypot(e.x - e.rx, e.z - e.rz) < 1) teleportNear(e);
+    e.rx = e.x; e.rz = e.z;
+  }
+  if (e.down > 0) { e.down -= dt; if (e.down <= 0) { e.g.rotation.x = 0; e.g.position.y = 0; } return; }
+  if (e.kb) {
+    const k = e.kb; k.t -= dt;
+    [e.x, e.z] = pushOut(e.x + k.vx * dt, e.z + k.vz * dt, 0.4);
+    if (k.t <= 0) {
+      if (Math.hypot(e.x - k.sx, e.z - k.sz) < 3) { e.stun = 1.5; popup('SPLAT', '#ffb0b0'); }
+      e.kb = null;
+    }
+    e.g.position.x = e.x; e.g.position.z = e.z;
+    return;
+  }
+  if (e.stun > 0) { e.stun -= dt; return; }
+  const ez = zoneOf(e.x, e.z);
+  if (ez >= 0 && G.rooms[ez].pit) { kill(e, 'FELL'); return; }
+  const pz = zoneOf(P.x, P.z), dx = P.x - e.x, dz = P.z - e.z, dist = Math.hypot(dx, dz);
+  const direct = ez === pz;
+  if (e.type === 'boss') {
+    e.faceT -= dt;
+    if (e.faceT <= 0) { e.faceT = 2.2; e.g.rotation.y = Math.atan2(dx, dz); }   // shield swings to the player
+  }
+  if (e.type === 'gunman' && dist <= 12 && clearLine(e.x, e.z, P.x, P.z)) {
+    e.g.rotation.y = Math.atan2(dx, dz);
+    if (e.cool > 0) { e.cool -= dt; e.laser.visible = false; return; }
+    e.laser.visible = true; setLaser(e.laser, e.x, e.z, P.x, P.z);
+    e.aim += dt;
+    if (e.aim >= e.S.aim) {
+      e.aim = 0; e.cool = e.S.cd; e.laser.visible = false;
+      sfx('gun'); puff(e.x, 1.3, e.z, 0xffe080, 4, 1);
+      hurt(e.S.dmg, 'shot by a gunman');
+    }
+    return;
+  }
+  if (e.laser) e.laser.visible = false;
+  e.aim = 0;
+  let tx = P.x, tz = P.z, sp = e.S.spd;
+  if (!direct) {
+    if (e.pathT <= 0) { e.path = routeFor(e, pz); e.pi = 0; e.pathT = 0.6; }
+    e.pathT -= dt;
+    if (e.pi < e.path.length) {
+      const n = e.path[e.pi], [nx, nz] = NODE(n), ri = n >= 8 ? n - 8 : ez, door = ri >= 0 ? G.doors[ri] : null;
+      if (door && (!door.open || door.locked > 0)) {
+        const ax = ez < 0 ? 0 : door.side * 2.6;
+        if (Math.hypot(ax - e.x, door.zc - e.z) > 0.5) { tx = ax; tz = door.zc; }
+        else {
+          e.g.rotation.y = Math.atan2(door.hx - e.x, door.hz - e.z);
+          e.kickT -= dt;
+          if (e.kickT <= 0) { e.kickT = 0.8; kickDoor(door); }
+          return;
+        }
+      } else {
+        tx = nx; tz = nz;
+        if (Math.hypot(nx - e.x, nz - e.z) < 0.45) e.pi++;
+      }
+    }
+  }
+  if (direct && dist <= e.S.rng && e.type !== 'gunman') {
+    e.g.rotation.y = Math.atan2(dx, dz);
+    if (e.cool > 0) e.cool -= dt;
+    else {
+      e.wind += dt;
+      if (e.wind >= e.S.wind) { e.wind = 0; e.cool = e.S.cd; sfx('punch'); hurt(e.S.dmg, 'punched'); }
+    }
+    e.mat.emissive.setHex(e.wind > 0 ? 0x550000 : 0);
+    return;
+  }
+  e.wind = 0; e.mat.emissive.setHex(0);
+  if (e.type === 'gunman' && direct && dist < 4) return;
+  if (e.type === 'thug' && direct && dist > 7) sp = e.S.run;
+  moveEnt(e, tx, tz, sp, dt);
+}
+
+// ---------- player movement ----------
+function movePlayer(dt) {
+  const sp = (keys.ShiftLeft || keys.ShiftRight) ? 7 : 4.5;
+  const mx = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0), mz = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
+  const fx = -Math.sin(P.yaw), fz = -Math.cos(P.yaw), rx = Math.cos(P.yaw), rz = -Math.sin(P.yaw);
+  let wx = rx * mx + fx * mz, wz = rz * mx + fz * mz;
+  const l = Math.hypot(wx, wz);
+  if (l > 0) { wx /= l; wz /= l; }
+  const k = Math.min(1, dt * 12);
+  P.vx += (wx * sp - P.vx) * k; P.vz += (wz * sp - P.vz) * k;
+  [P.x, P.z] = pushOut(P.x + P.vx * dt, P.z + P.vz * dt, 0.35);
+}
+function updateCam() {
+  const s = G.shake;
+  cam.position.set(P.x + rnd(-1, 1) * s * 0.2, 1.6 + rnd(-1, 1) * s * 0.15, P.z + rnd(-1, 1) * s * 0.2);
+  cam.rotation.set(P.pitch, P.yaw, 0);
+  cam.updateMatrixWorld();
+}
+
+// ---------- flow ----------
+function lockPointer() { try { const p = cv.requestPointerLock(); if (p && p.catch) p.catch(() => {}); } catch (e) { /* lock is optional */ } }
+function newRun() {
+  Object.assign(G, { floor: 1, hp: 100, time: 0, score: 0, combo: 0, slams: 0, crunches: 0, doorsUsed: 0,
+    mode: 'play', hitstop: 0, shake: 0, lastHurt: -99, hurtT: -9 });
+  hide('ov-end'); hide('ov-title'); hide('ov-pause'); $('fade').style.opacity = 0;
+  buildFloor(1);
+}
+function startRun() {
+  if (G.mode !== 'title') return;
+  initAudio(); newRun(); lockPointer();
+}
+function resume() {
+  if (G.mode !== 'pause') return;
+  G.mode = 'play'; hide('ov-pause'); lockPointer();
+}
+function nextFloor() {
+  if (G.floor >= 5) { finish(); return; }
+  popup('FLOOR ' + (G.floor + 1), '#9fe3ff');
+  buildFloor(G.floor + 1);
+}
+function skip() { if (G.mode === 'play') nextFloor(); }
+function finish() {
+  G.mode = 'end';
+  let best = null;
+  try {
+    best = +localStorage.getItem('doorman_best') || null;
+    if (!best || G.time < best) { best = G.time; localStorage.setItem('doorman_best', String(G.time)); }
+  } catch (e) { /* storage optional */ }
+  txt('endstats', `Time ${fmt(G.time)}   Slams ${G.slams}   Crunches ${G.crunches}   Doors used ${G.doorsUsed}   Score ${G.score}   Best time ${best ? fmt(best) : '-'}`);
+  show('ov-end');
+  try { document.exitPointerLock(); } catch (e) { /* ignore */ }
+}
+
+// ---------- per-frame update ----------
+function hud(left) {
+  const cfg = FLOORS[G.floor];
+  txt('floorline', `Reach the roof: floor ${G.floor}/5`);
+  txt('objective', G.exitOpen ? 'Stairwell unlocked: follow the arrow' : cfg.boss && left <= 1 ? 'Take down the boss' : 'Clear the floor: ' + left + ' left');
+  txt('enleft', G.exitOpen ? '' : `Enemies left: ${left}`);
+  txt('hint', cfg.hint);
+  $('barin').style.width = (G.total ? G.kills / G.total * 100 : 0) + '%';
+  txt('hpnum', Math.max(0, Math.ceil(G.hp)));
+  $('hpin').style.width = Math.max(0, G.hp) + '%';
+  txt('clock', fmt(G.time));
+  txt('score', 'Score ' + G.score + (G.combo >= 2 ? '   x' + G.combo : ''));
+  const a = G.aim, c = $('cross'), ring = $('ring');
+  c.style.background = a ? '#ffd84a' : '#fff';
+  c.style.width = c.style.height = a ? '9px' : '6px';
+  if (a && a.cd > 0) { ring.style.display = 'block'; ring.style.setProperty('--p', (a.cd / 1.5 * 100).toFixed(0)); }
+  else ring.style.display = 'none';
+  const bearing = Math.atan2(-P.x, 29.5 - P.z), fwd = Math.atan2(-Math.sin(P.yaw), -Math.cos(P.yaw));
+  let rel = bearing - fwd;
+  while (rel > Math.PI) rel -= 2 * Math.PI;
+  while (rel < -Math.PI) rel += 2 * Math.PI;
+  $('arrow').style.transform = `rotate(${-rel}rad)`;
+  $('arrow').style.color = G.exitOpen ? '#7fff9f' : '#ff8a6a';
+}
+function step(dt, rd) {
+  if (G.mode === 'dead') {
+    G.deadT -= rd;
+    if (G.deadT <= 0) { G.hp = 100; buildFloor(G.floor); G.mode = 'play'; $('fade').style.opacity = 0; }
+    return;
+  }
+  if (G.mode !== 'play') return;
+  G.time += dt; G.noKillT += dt;
+  G.comboT -= dt; if (G.comboT <= 0) G.combo = 0;
+  movePlayer(dt);
+  const pz = zoneOf(P.x, P.z);
+  if (pz >= 0 && G.rooms[pz].pit) { die('fell down the shaft'); return; }
+
+  raycaster.setFromCamera({ x: 0, y: 0 }, cam);
+  const hit = raycaster.intersectObjects(pick, false)[0];
+  G.aim = hit && hit.distance <= 25 && hit.object.userData.door ? hit.object.userData.door : null;
+  for (const d of G.doors) updDoor(d, dt);
+
+  if (G.queue.length) {
+    G.spawnT -= dt;
+    if (G.spawnT <= 0 && G.enemies.filter(e => !e.dog && !e.dead).length < 7) {
+      G.spawnT = 3;
+      const rm = roomPick(9) || G.rooms.find(r => r.kind === 'normal');
+      if (rm) spawnEnemy(G.queue.pop(), rm.side * 8, rm.zc + rnd(-3, 3));
+    }
+  }
+  for (const e of G.enemies) updEnemy(e, dt);
+  G.enemies = G.enemies.filter(e => !e.removed);
+  if (G.mode !== 'play') return;
+
+  // help arrives if the floor stalls
+  if (G.noKillT > 30) {
+    G.noKillT = 0;
+    for (const e of G.enemies) {
+      if (e.dead || e.dog) continue;
+      e.x = rnd(-0.5, 0.5); e.z = clamp(P.z + (Math.random() < 0.5 ? -7 : 7), -29, 29);
+      e.g.position.x = e.x; e.g.position.z = e.z; e.path = []; e.pathT = 0;
+    }
+  }
+
+  for (const s of G.steams) {
+    s.t -= dt;
+    if (P.x > s.x0 && P.x < s.x1 && P.z > s.z0 && P.z < s.z1) hurt(22 * dt, 'scalded by steam');
+    for (const e of G.enemies) if (!e.dead && e.x > s.x0 && e.x < s.x1 && e.z > s.z0 && e.z < s.z1) e.stun = Math.max(e.stun, 0.2);
+  }
+  G.steams = G.steams.filter(s => { if (s.t > 0) return true; W.remove(s.m); return false; });
+  for (const p of G.parts) {
+    p.vy -= 6 * dt;
+    p.m.position.x += p.vx * dt; p.m.position.y += p.vy * dt; p.m.position.z += p.vz * dt;
+    if (p.m.position.y < 0.02) { p.m.position.y = 0.02; p.vy = 0; }
+    p.life -= dt; p.m.scale.setScalar(Math.max(0.05, p.life));
+  }
+  G.parts = G.parts.filter(p => { if (p.life > 0) return true; W.remove(p.m); return false; });
+
+  const left = G.queue.length + G.enemies.filter(e => !e.dog && !e.dead).length;
+  if (!G.exitOpen && left === 0) {
+    G.exitOpen = true; G.exitMat.color.setHex(0x22aa55); G.exitMat.emissive.setHex(0x116633);
+    popup('STAIRWELL UNLOCKED', '#7fff9f');
+  }
+  if (G.exitOpen && Math.hypot(P.x, P.z - 29.5) < 1.8) { nextFloor(); return; }
+  if (G.hp < 100 && G.time - G.lastHurt > 4) G.hp = Math.min(100, G.hp + 5 * dt);
+  hud(left);
+}
+
+// ---------- input ----------
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'Space' || e.code === 'Enter') {
+    e.preventDefault();
+    if (G.mode === 'title') startRun(); else if (G.mode === 'pause') resume();
+  }
+  if (e.code === 'KeyR' && G.mode === 'end') newRun();
+  if (e.code === 'Backquote') skip();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+addEventListener('mousedown', e => {
+  if (G.mode === 'title') { startRun(); return; }
+  if (G.mode === 'pause') { resume(); return; }
+  if (G.mode !== 'play') return;
+  if (!document.pointerLockElement) lockPointer();
+  if (e.button === 0) clickDoor(false); else if (e.button === 2) clickDoor(true);
+});
+addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('mousemove', e => {
+  if (document.pointerLockElement === cv && G.mode === 'play') {
+    P.yaw -= e.movementX * 0.0022;
+    P.pitch = clamp(P.pitch - e.movementY * 0.0022, -1.3, 1.3);
+  }
+});
+document.addEventListener('pointerlockchange', () => {
+  if (document.pointerLockElement === cv) { G.lockedOnce = true; if (G.mode === 'pause') resume(); }
+  else if (G.lockedOnce && G.mode === 'play') { G.mode = 'pause'; show('ov-pause'); }
+});
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix();
+});
+
+// ---------- loop (rAF scheduled first; every frame guarded) ----------
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  try {
+    const rd = Math.min(0.05, (now - last) / 1000); last = now;
+    let dt = rd;
+    if (G.hitstop > 0) { G.hitstop -= rd; dt = 0; }
+    G.shake *= Math.exp(-rd * 8);
+    updateCam();
+    step(dt, rd);
+    updateCam();
+    renderer.render(scene, cam);
+  } catch (err) { console.error(err); }
+}
+buildFloor(1);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

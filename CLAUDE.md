@@ -17,6 +17,8 @@ Goal: many cheap playable prototypes; user playtests and picks one to lock in.
 - Playtest verdicts (round 3): Salt Herd = chore; Hurdle Hurl = fast-paced chore; Valley Line = generic endless-runner copy; Lantern Fling = awkward controls; Signal Surfer = strongest (music+flow) but too precise for an arbitrary target. Round 1-2: only Oak Fling fun (fling + visible growth); Murex intuitive but boring.
 - Playtest picks (rounds 5-6): Bell, Frequency, Zid, Meter, Route 93 (plus earlier Oak Fling, Signal Surfer, Foundry Blade, Bounce Duel). Common thread: one strong physical/perceptual verb with a twist on an established feel (time-freeze radius, tuning what's solid, launching with a wall, rhythm-as-combat, mirror-only threat).
 - Lessons: avoid pure maintenance/upkeep loops (chores); avoid copying a genre's template; precision demands must feel fair and meaningful (clear, readable targets); give the player choices with depth (risk/reward, positioning, combos) while keeping the entry instant.
+- Playtest picks (round 7): Tinea (best: one multipurpose verb — fold = dodge + drop + escape — so complex situations feel mastered and deaths feel fair), Splat (paint feel satisfying, loop underwhelming), Coupling (great set piece, unclear objective/motivation), Polarity (cool verb, softlock: lone enemy on a ledge unreachable), Tuba (feels powerful but shallow).
+- Round 7 lessons: one verb that solves many situations > one verb with one use; the concept must pay off in the moment-to-moment loop, not just on paper; always show the objective + stakes on screen; no softlocks — every enemy reachable/beatable with the core verb, plus a fallback (enemies come to you, stage timer); power fantasy needs depth: enemy types that each demand a different use of the verb.
 - Mature/combat/violent themes are welcome. Three.js CDN pinned to 0.185.0 (matches local copy used for testing).
 
 - Round 5 brief style (user request): prototypes show an ORIGINAL core mechanic that could carry a full game, structured as a mini-campaign with a clear beginning and end (title, 4-5 stages each adding a twist, finale, ending screen).
@@ -78,3 +80,13 @@ Random Wikipedia titles: `curl -s -A game-jam-seed "https://en.wikipedia.org/w/a
 - 49-coupling (3D FP) — train roof defense; pull pins to detach cars with raiders.
 - 50-floe — slingshot leaps across tilting ice floes; carry survivors (heavier).
 - 51-tuba (3D FP) — charged sound blasts with wall echoes vs clockwork marchers.
+- 52-kuzushi — judo: grab charging attackers and redirect their momentum.
+- 53-whaleline — harpoon tow-line; swing the boat as a wrecking ball.
+- 54-gutter — drag comic-panel borders to crush goons, escort the hero.
+- 55-caecilia — burrow through soil, breach to snatch prey.
+- 56-diquis (3D) — push/kick/ride a giant stone sphere into raiders.
+- 57-slipstream (3D) — bike race: draft to charge attacks that barge rivals.
+- 58-doorman (3D FP) — slam or blast open any door you look at.
+- 59-slick (3D FP) — spray oil slicks, surf them, ignite them.
+- 60-pit — mosh pit: dash on the beat through the crowd.
+- 61-gasp — lobe-finned fish lunging between pools as the tide moves.

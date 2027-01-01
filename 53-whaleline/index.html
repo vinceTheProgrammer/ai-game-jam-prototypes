@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WHALELINE</title>
+<style>
+html,body{margin:0;height:100%;background:#02080f;overflow:hidden}
+body{display:flex;align-items:center;justify-content:center;user-select:none}
+#c{display:block;background:#0d3a63;cursor:crosshair}
+.ov{position:fixed;inset:0;z-index:10;display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(2,12,24,.86);color:#e8f7ff;font-family:system-ui,sans-serif;text-align:center;cursor:pointer}
+.ov h1{margin:0 0 10px;font-size:60px;letter-spacing:10px;color:#ffd38a;text-shadow:0 0 20px #ff8c2e}
+.ov p{margin:6px 0;font-size:18px;max-width:760px}.ov .sm{opacity:.65;font-size:14px}
+.ov td{padding:3px 22px;font-size:19px;text-align:left}.hide{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="c" width="960" height="540"></canvas>
+<div id="title" class="ov"><h1>WHALELINE</h1><p>mouse to steer, click to harpoon, RMB to reel, Space to cut.</p><p class="sm">Click or press Space / Enter to start</p></div>
+<div id="pause" class="ov hide"><h1>PAUSED</h1><p class="sm">Esc or P to resume</p></div>
+<div id="end" class="ov hide" style="cursor:default"><h1>THE SEA IS QUIET</h1><table id="stats"></table><p class="sm">R to replay</p></div>
+<script>
+(() => {
+'use strict';
+const W = 960, H = 540, WW = 2400, WH = 1600, TAU = Math.PI * 2;
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const rnd = (a, b) => a + Math.random() * (b - a);
+const dist = (ax, ay, bx, by) => Math.hypot(ax - bx, ay - by);
+const angDiff = (a, b) => { let d = (b - a) % TAU; if (d > Math.PI) d -= TAU; if (d < -Math.PI) d += TAU; return d; };
+const segDist = (px, py, ax, ay, bx, by) => { const vx = bx - ax, vy = by - ay, t = clamp(((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy), 0, 1); return Math.hypot(ax + vx * t - px, ay + vy * t - py); };
+const fmtTime = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+const KIND = ['eel', 'serp', 'crab', null, null];
+const STAGES = [
+  { name: 'Calm', goal: 8, obj: 'Kill 8 eels by ramming them', cap: { eel: 5 } },
+  { name: 'The Run', goal: 2, obj: 'Land 2 serpents: harpoon, get towed, reel in', cap: { serp: 2 } },
+  { name: 'Reef', goal: 2, obj: 'Land 2 crab-turtles: ram the back or tow into rocks', cap: { crab: 2 } },
+  { name: 'Storm', goal: 1, obj: 'Tow upstream to the harbor light', cap: { serp: 2, eel: 3 } },
+  { name: 'Kraken', goal: 4, obj: 'Harpoon the eye when it opens, then ram it 4 times', cap: {} },
+];
+const SPAWN = [{ x: 1200, y: 1200 }, { x: 1200, y: 1200 }, { x: 300, y: 800 }, { x: 1200, y: 1400 }, { x: 1200, y: 1250 }];
+const LIGHT = { x: 1200, y: 130 }, KRAKEN = { x: 1200, y: 800 };
+const mouse = { x: W / 2, y: H / 2 }, keys = { reel: false };
+const G = { mode: 'title', t: 0, stage: 0, score: 0, best: 0, rams: 0, lands: 0, eels: 0, topSpeed: 0, elapsed: 0, combo: 0, comboT: -9,
+  boat: null, cam: { x: 1200, y: 1200, z: 1 }, cur: [0, 0], creatures: [], rocks: [], reefs: [], harp: null, line: null,
+  parts: [], popups: [], rings: [], prog: 0, bestProg: 0, lastProg: 0, timer: 0, card: 0, shake: 0, hitstop: 0,
+  ten: 0, wasTaut: false, tugT: 0, whooshT: 0, spawnCool: 0, id: 0 };
+window.G = G;
+const streaks = Array.from({ length: 260 }, () => ({ x: rnd(0, WW), y: rnd(0, WH), l: rnd(20, 60) }));
+const ovs = { title: document.getElementById('title'), pause: document.getElementById('pause'), end: document.getElementById('end') };
+
+/* ---------- audio (WebAudio synth) ---------- */
+let AC = null, master = null, noiseBuf = null, creakO = null, creakG = null;
+function audioInit() {
+  if (AC) return;
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    master = AC.createGain(); master.gain.value = 0.35; master.connect(AC.destination);
+    noiseBuf = AC.createBuffer(1, AC.sampleRate, AC.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    creakO = AC.createOscillator(); creakO.type = 'sawtooth'; creakO.frequency.value = 60;
+    const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 700;
+    creakG = AC.createGain(); creakG.gain.value = 0;
+    creakO.connect(lp); lp.connect(creakG); creakG.connect(master); creakO.start();
+  } catch (e) { AC = null; }
+}
+function tone(f, dur, type, vol, f2) {
+  if (!AC) return;
+  try {
+    const t = AC.currentTime, o = AC.createOscillator(), g = AC.createGain();
+    o.type = type || 'sine'; o.frequency.setValueAtTime(f, t);
+    if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol || 0.3, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(master); o.start(t); o.stop(t + dur + 0.05);
+  } catch (e) { /* audio is optional */ }
+}
+function noise(dur, vol, freq, q) {
+  if (!AC) return;
+  try {
+    const t = AC.currentTime, s = AC.createBufferSource(), f = AC.createBiquadFilter(), g = AC.createGain();
+    s.buffer = noiseBuf; f.type = 'bandpass'; f.frequency.value = freq || 1200; f.Q.value = q || 1;
+    g.gain.setValueAtTime(vol || 0.3, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(f); f.connect(g); g.connect(master); s.start(t, Math.random() * 0.5, dur + 0.05);
+  } catch (e) { /* audio is optional */ }
+}
+
+/* ---------- fx ---------- */
+function popup(x, y, text, color, size) { G.popups.push({ x, y, text, color, size: size || 14, life: 1.1, max: 1.1 }); }
+function burst(x, y, n, color, sp, life, size) {
+  for (let i = 0; i < n && G.parts.length < 600; i++) {
+    const a = rnd(0, TAU), s = rnd(0.2, 1) * sp;
+    G.parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: life * rnd(0.6, 1), max: life, color, size: size * rnd(0.6, 1.2) });
+  }
+}
+function addRing(src, r0, r1, dur, color) { G.rings.push({ src, r0, r1, t: 0, dur, color }); }
+function updFx(dt) {
+  for (const p of G.parts) { p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; const f = Math.exp(-3 * dt); p.vx *= f; p.vy *= f; }
+  G.parts = G.parts.filter(p => p.life > 0);
+  for (const p of G.popups) { p.life -= dt; p.y -= 28 * dt; }
+  G.popups = G.popups.filter(p => p.life > 0);
+  for (const r of G.rings) r.t += dt;
+  G.rings = G.rings.filter(r => r.t < r.dur);
+}
+
+/* ---------- level ---------- */
+function addRock(x, y, r) { G.rocks.push({ x, y, r }); }
+function addReef(cx, cy, R, n) {
+  G.reefs.push({ x: cx, y: cy, r: R });
+  for (let j = 0; j < n; j++) { const a = rnd(0, TAU), d = R * 0.75 * Math.sqrt(Math.random()); addRock(cx + Math.cos(a) * d, cy + Math.sin(a) * d, rnd(14, 26)); }
+}
+function addWall(x1, y1, x2, y2, g0, g1) {
+  const n = Math.floor(dist(x1, y1, x2, y2) / 44);
+  for (let j = 0; j <= n; j++) { const t = j / n; if (t <= g0 || t >= g1) addRock(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, 20); }
+}
+function makeLevel(i) {
+  const sp = SPAWN[i];
+  const ok = (x, y) => dist(x, y, sp.x, sp.y) > 260 && dist(x, y, LIGHT.x, LIGHT.y) > 220 && dist(x, y, KRAKEN.x, KRAKEN.y) > 520;
+  const reefs = { 0: [3, 130, 6], 1: [4, 120, 6], 3: [5, 110, 7] }[i];
+  if (reefs) for (let j = 0; j < reefs[0]; j++) { const x = rnd(250, WW - 250), y = rnd(250, WH - 250); if (ok(x, y)) addReef(x, y, reefs[1], reefs[2]); }
+  if (i === 2) { addWall(700, 100, 700, 1500, 0.4, 0.55); addWall(1300, 0, 1300, 1200, 0.6, 0.75); addReef(450, 600, 110, 4); addReef(1750, 500, 120, 6); }
+  if (i === 4) {
+    G.reefs.push({ x: KRAKEN.x, y: KRAKEN.y, r: 420 });
+    const gaps = [-Math.PI / 2, 0, Math.PI / 2, Math.PI];
+    for (let j = 0; j < 24; j++) { const a = j / 24 * TAU; if (!gaps.some(g => Math.abs(angDiff(a, g)) < 0.16)) addRock(KRAKEN.x + Math.cos(a) * 340, KRAKEN.y + Math.sin(a) * 340, 22); }
+  }
+}
+function clearAt(x, y) {
+  let m = Math.min(x - 40, WW - 40 - x, y - 40, WH - 40 - y, 400);
+  for (const r of G.rocks) m = Math.min(m, dist(x, y, r.x, r.y) - r.r);
+  return m;
+}
+function openDir(x, y, base) {
+  let best = base, bs = -1e9;
+  for (const o of [0, 0.5, -0.5, 1, -1, 1.6, -1.6, 2.4, -2.4, Math.PI]) {
+    const a = base + o, c = Math.cos(a), s = Math.sin(a);
+    const s1 = clearAt(x + c * 120, y + s * 120), s2 = clearAt(x + c * 260, y + s * 260);
+    const sc = Math.min(s1, s2) + 0.5 * s2 - Math.abs(o) * 20;
+    if (sc > bs) { bs = sc; best = a; }
+  }
+  return best;
+}
+function freeSpot(minD, maxD) {
+  const B = G.boat;
+  for (let t = 0; t < 40; t++) {
+    const a = rnd(0, TAU), d = rnd(minD, maxD), x = B.x + Math.cos(a) * d, y = B.y + Math.sin(a) * d;
+    if (x > 60 && y > 60 && x < WW - 60 && y < WH - 60 && clearAt(x, y) > 40) return { x, y };
+  }
+  return { x: clamp(B.x + 400, 80, WW - 80), y: clamp(B.y, 80, WH - 80) };
+}
+
+/* ---------- creatures ---------- */
+function mk(k, x, y) {
+  const c = { id: ++G.id, k, x, y, vx: 0, vy: 0, a: rnd(0, TAU), r: 10, mass: 1, hp: 1, maxHp: 1, tied: false, dead: false,
+    cool: 0, rc: 0, off: 0, hunt: 0, dirT: 0, dir: 0, wt: 0, wand: rnd(0, TAU), hx: x, hy: y, tiredS: false, sub: 0, diveT: 8, ringS: false };
+  if (k === 'serp') { c.r = 11; c.mass = 4; c.hp = c.maxHp = 3; }
+  if (k === 'crab') { c.r = 22; c.mass = 6; c.hp = c.maxHp = 3; }
+  return c;
+}
+function mkKraken() {
+  return Object.assign(mk('kraken', KRAKEN.x, KRAKEN.y), { r: 62, mass: 10, hp: 4, maxHp: 4, phase: 'sub', ph: 0, stun: 0, ring: false, arms: [], armT: 1.5 });
+}
+function partsOf(c) {
+  if (c.k !== 'serp') return [{ x: c.x, y: c.y, r: c.r }];
+  const o = [], cs = Math.cos(c.a), sn = Math.sin(c.a);
+  for (const s of [-48, -24, 0, 24, 48]) o.push({ x: c.x + cs * s, y: c.y + sn * s, r: 11 });
+  return o;
+}
+function spawnOne(k) {
+  let p = null, home = null;
+  if (k === 'eel') { const e = G.creatures.find(c => c.k === 'eel' && !c.dead); if (e) { p = { x: e.x + rnd(-60, 60), y: e.y + rnd(-60, 60) }; home = e; } }
+  if (!p) p = freeSpot(480, 700);
+  const c = mk(k, p.x, p.y);
+  if (home) { c.hx = home.hx; c.hy = home.hy; }
+  G.creatures.push(c);
+}
+function aiCreature(c, dt) {
+  const B = G.boat, dB = dist(c.x, c.y, B.x, B.y), toB = Math.atan2(B.y - c.y, B.x - c.x), away = toB + Math.PI;
+  c.wt -= dt; if (c.wt <= 0) { c.wt = rnd(1.5, 3); c.wand = rnd(0, TAU); }
+  c.dirT -= dt;
+  let sp, dir;
+  if (c.tied) {
+    sp = c.k === 'serp' ? 420 : c.k === 'eel' ? 190 : 60;
+    if (c.dirT <= 0) { c.dirT = 0.4; c.dir = openDir(c.x, c.y, away + Math.sin(G.t * 0.7 + c.id) * (c.k === 'serp' ? 0.9 : 0.3)); }
+    dir = c.dir;
+  } else if (c.hunt > 0) { c.hunt -= dt; sp = c.k === 'serp' ? 150 : 120; dir = toB; }
+  else if (c.k === 'eel') {
+    if (dB < 280) { sp = 120; dir = toB; }
+    else { sp = 60; dir = dist(c.x, c.y, c.hx, c.hy) > 120 ? Math.atan2(c.hy - c.y, c.hx - c.x) : c.wand; }
+  } else if (c.k === 'serp') {
+    if (dB < 200) { if (c.dirT <= 0) { c.dirT = 0.5; c.dir = openDir(c.x, c.y, away); } sp = 150; dir = c.dir; }
+    else { sp = 45; dir = c.wand; }
+  } else if (dB < 170) { if (c.dirT <= 0) { c.dirT = 0.5; c.dir = openDir(c.x, c.y, away); } sp = 55; dir = c.dir; }
+  else { sp = 18; dir = c.wand; }
+  const k = Math.min(1, dt * (c.tied ? 2.5 : 3));
+  c.vx += (Math.cos(dir) * sp - c.vx) * k; c.vy += (Math.sin(dir) * sp - c.vy) * k;
+  if (Math.hypot(c.vx, c.vy) > 8) c.a = Math.atan2(c.vy, c.vx);
+}
+function drawPips(c) {
+  for (let i = 0; i < c.maxHp; i++) {
+    ctx.fillStyle = i < Math.ceil(c.hp) ? '#ffd38a' : 'rgba(0,0,0,0.45)';
+    ctx.beginPath(); ctx.arc(c.x + (i - (c.maxHp - 1) / 2) * 9, c.y - c.r - 10, 3.2, 0, TAU); ctx.fill();
+  }
+}
+function updKraken(k, dt) {
+  k.ph += dt;
+  if (k.phase === 'sub') {
+    if (k.ph > 3) { k.phase = 'open'; k.ph = 0; k.armT = 1.0; popup(k.x, k.y - 90, 'EYE OPENS!', '#ffe27a', 18); tone(660, 0.35, 'sine', 0.15, 990); }
+  } else if (k.phase === 'open') {
+    if (k.ph > 2.5) { k.phase = 'sub'; k.ph = 0; k.arms = []; }
+  } else {
+    k.stun -= dt;
+    if (k.stun <= 1 && !k.ring) { k.ring = true; addRing(k, 20, 70, 1, '#ffe27a'); tone(900, 0.6, 'sine', 0.08, 500); }
+    if (k.stun <= 0) {
+      if (G.line && G.line.c === k) { G.line = null; G.harp = null; }
+      k.tied = false; k.phase = 'sub'; k.ph = 0; k.arms = []; k.ring = false;
+      popup(k.x, k.y - 90, 'DIVES', '#7fd8ff', 18); tone(300, 0.6, 'sine', 0.3, 60); noise(0.4, 0.2, 500, 0.5);
+    }
+  }
+  if (k.phase !== 'sub' && (k.armT -= dt) <= 0) {
+    k.armT = k.phase === 'stun' ? 1.6 : 2.2;
+    const B = G.boat;
+    k.arms.push({ a: Math.atan2(B.y - k.y, B.x - k.x) + rnd(-0.15, 0.15), t: 0, st: 'warn', hit: false });
+  }
+  for (let i = k.arms.length - 1; i >= 0; i--) {
+    const a = k.arms[i]; a.t += dt;
+    if (a.st === 'warn' && a.t >= 0.8) { a.st = 'swing'; a.t = 0; }
+    else if (a.st === 'swing' && a.t >= 0.6) k.arms.splice(i, 1);
+  }
+}
+function drawCreature(c) {
+  ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.a); ctx.lineCap = 'round';
+  ctx.globalAlpha = c.sub > 0 ? 0.25 : 1;
+  if (c.k === 'eel') {
+    ctx.strokeStyle = '#3e9460'; ctx.lineWidth = 6; ctx.beginPath();
+    for (let i = 0; i <= 8; i++) { const s = -16 + i * 4, y = Math.sin(G.t * 12 - i * 0.9) * 3 * (i / 8); if (i) ctx.lineTo(s, y); else ctx.moveTo(s, y); }
+    ctx.stroke(); ctx.fillStyle = '#c8ffb0'; ctx.beginPath(); ctx.arc(16, 0, 4, 0, TAU); ctx.fill();
+  } else if (c.k === 'serp') {
+    ctx.strokeStyle = '#2f4fa8'; ctx.lineWidth = 22; ctx.beginPath();
+    for (let i = 0; i <= 10; i++) { const s = -55 + i * 11, y = Math.sin(G.t * 5 - i * 0.7) * 4 * (i / 10); if (i) ctx.lineTo(s, y); else ctx.moveTo(s, y); }
+    ctx.stroke();
+    ctx.fillStyle = '#4a6ee0'; ctx.beginPath(); ctx.arc(52, Math.sin(G.t * 5 - 7) * 4, 12, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#ffe66b'; ctx.beginPath(); ctx.arc(56, -5, 2.5, 0, TAU); ctx.arc(56, 5, 2.5, 0, TAU); ctx.fill();
+  } else {
+    ctx.strokeStyle = '#2c3415'; ctx.lineWidth = 3; ctx.beginPath();
+    for (const sd of [-1, 1]) for (const lx of [-8, 0, 8]) { ctx.moveTo(lx, sd * 12); ctx.lineTo(lx + 2, sd * 27 + Math.sin(G.t * 8 + lx) * 2); }
+    ctx.stroke();
+    ctx.fillStyle = '#6f7c3a'; ctx.lineWidth = 2; ctx.beginPath(); ctx.ellipse(0, 0, 22, 17, 0, 0, TAU); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#b9c98a'; ctx.beginPath(); ctx.ellipse(16, 0, 7, 11, 0, 0, TAU); ctx.fill();
+  }
+  ctx.restore();
+  if (c.k !== 'eel' && c.sub <= 0) drawPips(c);
+}
+function drawKraken(k) {
+  ctx.lineCap = 'round';
+  for (const a of k.arms) {
+    ctx.beginPath(); ctx.moveTo(k.x, k.y);
+    if (a.st === 'warn') {
+      ctx.strokeStyle = `rgba(0,0,0,${0.25 + 0.2 * Math.sin(G.t * 20) ** 2})`; ctx.lineWidth = 34;
+      ctx.lineTo(k.x + Math.cos(a.a) * 190, k.y + Math.sin(a.a) * 190); ctx.stroke();
+    } else {
+      const ang = a.a - 0.7 + 1.4 * Math.min(1, a.t / 0.6);
+      ctx.lineTo(k.x + Math.cos(ang) * 190, k.y + Math.sin(ang) * 190);
+      ctx.strokeStyle = '#5a2470'; ctx.lineWidth = 22; ctx.stroke();
+      ctx.strokeStyle = '#c070d0'; ctx.lineWidth = 7; ctx.stroke();
+    }
+  }
+  if (k.phase === 'sub') {
+    ctx.fillStyle = 'rgba(60,30,80,0.35)'; ctx.beginPath(); ctx.arc(k.x, k.y, 62, 0, TAU); ctx.fill();
+    ctx.strokeStyle = 'rgba(200,240,255,0.3)'; ctx.lineWidth = 2;
+    for (let i = 0; i < 2; i++) { ctx.beginPath(); ctx.arc(k.x, k.y, 70 + ((G.t * 40 + i * 35) % 60), 0, TAU); ctx.stroke(); }
+    return;
+  }
+  const pulse = 0.5 + 0.5 * Math.sin(G.t * 10);
+  ctx.fillStyle = k.phase === 'stun' ? '#7a3a8c' : '#5a2470'; ctx.strokeStyle = '#2b0f36'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(k.x, k.y, 62, 0, TAU); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#f4f0ff'; ctx.beginPath(); ctx.arc(k.x, k.y, 20, 0, TAU); ctx.fill();
+  ctx.fillStyle = k.phase === 'stun' ? '#ff3b3b' : '#e0a020'; ctx.beginPath(); ctx.arc(k.x, k.y, 9 + pulse * 2, 0, TAU); ctx.fill();
+  if (k.phase === 'open') { ctx.strokeStyle = `rgba(255,230,120,${0.4 + 0.5 * pulse})`; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(k.x, k.y, 30, 0, TAU); ctx.stroke(); }
+  if (k.phase === 'stun') { ctx.strokeStyle = 'rgba(255,90,90,0.6)'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(k.x, k.y, 36 + pulse * 4, 0, TAU); ctx.stroke(); }
+  drawPips(k);
+}
+
+/* ---------- harpoon, rope, boat ---------- */
+function throwHarp() {
+  const B = G.boat, tx = G.cam.x + (mouse.x - W / 2) / G.cam.z, ty = G.cam.y + (mouse.y - H / 2) / G.cam.z;
+  const a = Math.atan2(ty - B.y, tx - B.x), dx = Math.cos(a), dy = Math.sin(a);
+  G.harp = { st: 'fly', x: B.x + dx * 14, y: B.y + dy * 14, dx, dy, d: 0, t: 0, x0: 0, y0: 0 };
+  noise(0.2, 0.2, 1200, 0.7); tone(700, 0.15, 'sine', 0.08, 300);
+}
+function missHarp(h) { h.st = 'back'; h.t = 0; h.x0 = h.x; h.y0 = h.y; }
+function tieTo(c, h) {
+  const B = G.boat;
+  G.harp = null;
+  c.tied = true; c.tiredS = false; c.diveT = 8; c.ringS = false;
+  G.line = { c, L: Math.max(45, dist(B.x, B.y, h.x, h.y)), pull: 0, taut: false };
+  burst(h.x, h.y, 14, '#ffffff', 160, 0.4, 2.5); noise(0.25, 0.3, 1500, 0.8);
+  if (c.k === 'kraken') {
+    c.phase = 'stun'; c.stun = 8; c.ring = false; G.score += 200;
+    popup(c.x, c.y - 90, 'EYE! PERFECT', '#ff5a5a', 24);
+    G.hitstop = Math.max(G.hitstop, 0.07); G.shake = 8; tone(880, 0.25, 'square', 0.2, 1320);
+  } else { popup(c.x, c.y - 20, 'HOOKED', '#ffffff', 16); tone(260, 0.3, 'sawtooth', 0.15, 180); }
+}
+function updHarp(dt) {
+  const h = G.harp; if (!h) return;
+  const B = G.boat;
+  if (h.st === 'back') {
+    h.t += dt; const u = Math.min(1, h.t / 0.5);
+    h.x = h.x0 + (B.x - h.x0) * u; h.y = h.y0 + (B.y - h.y0) * u;
+    if (u >= 1) G.harp = null;
+    return;
+  }
+  const s = 900 * dt; h.x += h.dx * s; h.y += h.dy * s; h.d += s;
+  for (const c of G.creatures) {
+    if (c.dead || c.tied || c.sub > 0) continue;
+    if (c.k === 'kraken') { if (c.phase === 'open' && dist(h.x, h.y, c.x, c.y) < 30) { tieTo(c, h); return; } continue; }
+    for (const p of partsOf(c)) if (dist(h.x, h.y, p.x, p.y) < p.r + 4) { tieTo(c, h); return; }
+  }
+  for (const r of G.rocks) if (dist(h.x, h.y, r.x, r.y) < r.r) { missHarp(h); return; }
+  if (h.d >= 360) missHarp(h);
+}
+function cutLine(auto) {
+  const ln = G.line; if (!ln) return;
+  ln.c.tied = false; G.line = null; G.harp = null;
+  if (!auto) { popup(G.boat.x, G.boat.y - 22, 'CUT', '#ffffff', 16); noise(0.15, 0.25, 2200, 1); }
+}
+function ropeSolve(ln) {
+  const c = ln.c, B = G.boat, L = ln.L;
+  const dx = c.x - B.x, dy = c.y - B.y, d = Math.hypot(dx, dy) || 1e-6;
+  const nx = dx / d, ny = dy / d;
+  if (d <= L) return;
+  ln.taut = true;
+  const wC = 1 / c.mass, inv = 1 + wC, e = d - L;
+  B.x += nx * e / inv; B.y += ny * e / inv;
+  c.x -= nx * e * wC / inv; c.y -= ny * e * wC / inv;
+  const v = (c.vx - B.vx) * nx + (c.vy - B.vy) * ny;
+  let J = 0;
+  if (v > 0) { J = v / inv; B.vx += nx * J; B.vy += ny * J; c.vx -= nx * J * wC; c.vy -= ny * J * wC; }
+  ln.pull = Math.max(ln.pull, e * 0.5 + J);
+}
+function updLine(dt) {
+  const ln = G.line; if (!ln) return;
+  const c = ln.c, reel = keys.reel;
+  if (c.dead) { G.line = null; return; }
+  if (c.k === 'serp') {
+    c.diveT -= dt;
+    if (c.diveT <= 1 && !c.ringS) { c.ringS = true; addRing(c, 14, 60, 1, '#7fd8ff'); }
+    if (c.diveT <= 0) {
+      cutLine(true); c.sub = 4; c.diveT = 8; c.ringS = false;
+      popup(c.x, c.y - 20, 'DIVES!', '#7fd8ff', 18); tone(300, 0.6, 'sine', 0.3, 60); noise(0.4, 0.2, 500, 0.5);
+      return;
+    }
+  }
+  if (reel) ln.L = Math.max(40, ln.L - 160 * dt);
+  if (c.k === 'kraken') return;
+  c.hp -= (0.08 + (reel ? 0.3 : 0)) * dt;
+  if (c.hp <= 1 && !c.tiredS) { c.tiredS = true; popup(c.x, c.y - c.r - 18, 'TIRED: REEL IN!', '#ffd38a', 15); }
+  if (c.hp <= 0) killCreature(c, 'drain');
+  else if (reel && ln.L <= 40 && (c.hp <= 1 || c.k === 'eel')) killCreature(c, 'land');
+}
+function killCreature(c, how) {
+  if (c.dead) return;
+  c.dead = true; c.tied = false;
+  if (G.line && G.line.c === c) G.line = null;
+  const isEel = c.k === 'eel', pts = how === 'land' ? 300 : isEel ? 40 : 150;
+  if (isEel) G.eels++; else G.lands++;
+  if (c.k === KIND[G.stage]) G.prog++;
+  G.score += pts;
+  popup(c.x, c.y - 14, how === 'land' ? 'LANDED!' : how === 'drain' ? 'EXHAUSTED' : 'RAM KILL', '#ffe27a', how === 'land' ? 22 : 16);
+  popup(c.x, c.y + 6, '+' + pts, '#ffffff', 13);
+  burst(c.x, c.y, isEel ? 16 : 30, '#9ff4ff', 200, 0.6, 3);
+  tone(isEel ? 600 : 523, 0.25, 'triangle', 0.2, isEel ? 900 : 784);
+  G.shake = Math.max(G.shake, isEel ? 4 : 10);
+  if (!isEel && how !== 'drain') G.hitstop = Math.max(G.hitstop, 0.07);
+}
+
+/* ---------- collisions ---------- */
+function ram(c, p, rs, nx, ny) {
+  const B = G.boat;
+  if (c.k === 'crab' && Math.cos(c.a) * nx + Math.sin(c.a) * ny > 0.5) {
+    B.hp -= 8; B.vx += nx * rs * 0.3; B.vy += ny * rs * 0.3; G.shake = Math.max(G.shake, 5);
+    popup(p.x, p.y - 14, 'ARMOR -8', '#cfd8a0', 16); burst(p.x, p.y, 8, '#cfd8a0', 150, 0.3, 2); tone(120, 0.2, 'square', 0.25, 80);
+    return;
+  }
+  c.hp -= 1; G.rams++;
+  G.combo = G.t - G.comboT < 2.5 ? G.combo + 1 : 1; G.comboT = G.t;
+  const pts = 50 * G.combo; G.score += pts;
+  c.vx -= nx * rs * 0.45; c.vy -= ny * rs * 0.45;
+  burst(p.x, p.y, 12, '#ffd27a', 220, 0.35, 2.5);
+  const big = rs > 420;
+  popup(p.x, p.y - 14, big ? 'PERFECT!' : 'RAM', '#ffd27a', big ? 21 : 15);
+  popup(p.x, p.y + 4, '+' + pts + (G.combo > 1 ? '  x' + G.combo : ''), '#9ff4ff', 13);
+  tone(180 + Math.min(300, rs * 0.5), 0.12, 'square', 0.2, 90); noise(0.08, 0.25, 2000, 1);
+  G.shake = Math.max(G.shake, Math.min(12, rs / 40));
+  if (big) G.hitstop = Math.max(G.hitstop, 0.06);
+  if (c.hp <= 0) killCreature(c, 'ram');
+}
+function collideCreatures() {
+  const B = G.boat;
+  for (const c of G.creatures) {
+    if (c.dead || c.k === 'kraken' || c.sub > 0) continue;
+    for (const p of partsOf(c)) {
+      const dx = B.x - p.x, dy = B.y - p.y, d = Math.hypot(dx, dy), rr = p.r + 11;
+      if (d >= rr || d < 0.01) continue;
+      const nx = dx / d, ny = dy / d;
+      B.x += nx * (rr - d); B.y += ny * (rr - d);
+      const rvx = B.vx - c.vx, rvy = B.vy - c.vy, rs = Math.hypot(rvx, rvy), vn = rvx * nx + rvy * ny;
+      if (vn >= 0) continue;
+      B.vx -= nx * vn * 1.2; B.vy -= ny * vn * 1.2;
+      if (c.cool > 0) continue;
+      if (rs > (c.k === 'eel' ? 160 : 260)) { c.cool = 0.5; ram(c, p, rs, nx, ny); }
+      else { const dmg = c.k === 'eel' ? 4 : 4; c.cool = 1.0; B.hp -= dmg; popup(B.x, B.y - 16, '-' + dmg, '#ff7a7a', 14); tone(200, 0.1, 'sawtooth', 0.18, 110); }
+      if (c.dead) break;
+    }
+  }
+}
+function collideRocks() {
+  const B = G.boat;
+  for (const r of G.rocks) {
+    const dx = B.x - r.x, dy = B.y - r.y, d = Math.hypot(dx, dy), rr = r.r + 11;
+    if (d < rr && d > 0.01) {
+      const nx = dx / d, ny = dy / d;
+      B.x += nx * (rr - d); B.y += ny * (rr - d);
+      const vn = B.vx * nx + B.vy * ny;
+      if (vn < 0) {
+        if (-vn > 220 && B.cool <= 0) {
+          B.cool = 0.4; B.hp -= 25; G.shake = Math.max(G.shake, 9); G.hitstop = Math.max(G.hitstop, 0.05);
+          popup(B.x, B.y - 18, 'CRUNCH -25', '#ff6a5a', 17); burst(B.x, B.y, 14, '#e8f4ff', 180, 0.4, 2.5);
+          noise(0.3, 0.5, 400, 0.6); tone(90, 0.25, 'square', 0.25, 50);
+        }
+        B.vx -= nx * vn * 1.3; B.vy -= ny * vn * 1.3;
+      }
+    }
+    for (const c of G.creatures) {
+      if (c.dead || c.k === 'kraken' || c.sub > 0) continue;
+      for (const p of partsOf(c)) {
+        const ex = p.x - r.x, ey = p.y - r.y, ed = Math.hypot(ex, ey), er = r.r + p.r;
+        if (ed >= er || ed < 0.01) continue;
+        const nx = ex / ed, ny = ey / ed;
+        c.x += nx * (er - ed); c.y += ny * (er - ed);
+        const vn = c.vx * nx + c.vy * ny;
+        if (vn < 0) {
+          c.vx -= nx * vn * 1.3; c.vy -= ny * vn * 1.3;
+          if (-vn > 200 && c.rc <= 0) {
+            c.rc = 0.6; c.hp -= 1; popup(p.x, p.y - 12, 'ROCKS!', '#ffb26b', 14); burst(p.x, p.y, 8, '#d9c9a0', 140, 0.35, 2.2);
+            if (c.hp <= 0) { killCreature(c, 'ram'); break; }
+          }
+        }
+        break;
+      }
+    }
+  }
+}
+function krakenBoat() {
+  const k = G.creatures.find(c => c.k === 'kraken' && !c.dead);
+  if (!k) return;
+  const B = G.boat;
+  if (k.phase !== 'sub') {
+    const dx = B.x - k.x, dy = B.y - k.y, d = Math.hypot(dx, dy), rr = k.r + 11;
+    if (d < rr && d > 0.01) {
+      const nx = dx / d, ny = dy / d;
+      B.x += nx * (rr - d); B.y += ny * (rr - d);
+      const vn = B.vx * nx + B.vy * ny;
+      if (vn < 0) {
+        B.vx -= nx * vn * 1.2; B.vy -= ny * vn * 1.2;
+        if (k.phase === 'stun' && -vn > 260 && k.cool <= 0) {
+          k.cool = 0.5; k.hp -= 1; G.prog += 1; G.rams++; G.score += 150; G.shake = Math.max(G.shake, 10);
+          G.hitstop = Math.max(G.hitstop, 0.07);
+          popup(k.x, k.y - 72, 'RAM! ' + Math.max(0, k.hp) + ' LEFT', '#ffb0ff', 18);
+          burst(B.x, B.y, 16, '#ffb0ff', 220, 0.4, 3); tone(200, 0.2, 'square', 0.25, 120); noise(0.15, 0.35, 800, 1);
+          if (k.hp <= 0) killCreature(k, 'land');
+        } else if (B.cool <= 0) {
+          B.cool = 0.5; B.hp -= 8; popup(B.x, B.y - 16, '-8', '#ff7a7a', 14); G.shake = Math.max(G.shake, 4); tone(140, 0.15, 'square', 0.2, 80);
+        }
+      }
+    }
+  }
+  for (const a of k.arms) {
+    if (a.st !== 'swing' || a.hit) continue;
+    const ang = a.a - 0.7 + 1.4 * (a.t / 0.6), ex = k.x + Math.cos(ang) * 190, ey = k.y + Math.sin(ang) * 190;
+    if (segDist(B.x, B.y, k.x, k.y, ex, ey) < 16) {
+      a.hit = true; B.hp -= 15; B.vx += Math.cos(ang) * 320; B.vy += Math.sin(ang) * 320;
+      G.shake = Math.max(G.shake, 10); popup(B.x, B.y - 16, 'SWEEP -15', '#ff9ad8', 16); tone(90, 0.3, 'sawtooth', 0.3, 40);
+    }
+  }
+}
+
+/* ---------- stage flow ---------- */
+function maintain(dt) {
+  const B = G.boat;
+  for (const c of G.creatures) {
+    if (c.dead || c.tied || c.k === 'kraken') continue;
+    if (dist(c.x, c.y, B.x, B.y) > 700) { c.off += dt; if (c.off > 10) c.dead = true; } else c.off = 0;
+  }
+  G.creatures = G.creatures.filter(c => !c.dead);
+  G.spawnCool -= dt;
+  if (G.spawnCool > 0 || G.mode !== 'play') return;
+  const S = STAGES[G.stage];
+  for (const k in S.cap) {
+    const alive = G.creatures.filter(c => c.k === k).length;
+    if ((G.stage === 3 || G.prog + alive < S.goal) && alive < S.cap[k]) { spawnOne(k); G.spawnCool = 1.2; return; }
+  }
+}
+function checkStage() {
+  const S = STAGES[G.stage], B = G.boat;
+  if (G.stage === 3) {
+    G.prog = clamp(1 - (B.y - LIGHT.y) / (SPAWN[3].y - LIGHT.y), 0, 1);
+    if (dist(B.x, B.y, LIGHT.x, LIGHT.y) < 170) G.prog = 1;
+  }
+  if (G.prog > G.bestProg + 0.002) { G.bestProg = G.prog; G.lastProg = G.t; }
+  if (G.t - G.lastProg > 30) {
+    G.lastProg = G.t; popup(B.x, B.y - 30, 'THEY COME TO YOU', '#ffd38a', 15);
+    for (const c of G.creatures) {
+      if (c.k !== 'kraken') c.hunt = 12;
+      else if (c.phase === 'sub') c.ph = Math.max(c.ph, 3);
+    }
+  }
+  if (G.prog >= S.goal) clearStage();
+}
+function clearStage() {
+  if (G.mode !== 'play') return;
+  G.mode = 'clear'; G.timer = 2.6; G.score += 500;
+  if (G.line) { G.line.c.tied = false; G.line = null; }
+  G.harp = null;
+  popup(G.boat.x, G.boat.y - 30, G.stage === 4 ? 'KRAKEN DOWN +500' : 'STAGE CLEAR +500', '#ffd38a', 22);
+  [523, 659, 784].forEach((f, i) => setTimeout(() => tone(f, 0.3, 'triangle', 0.2), i * 120));
+}
+function startStage(i) {
+  const sp = SPAWN[i];
+  Object.assign(G, { stage: i, mode: 'play', timer: 0, card: 3.2, prog: 0, bestProg: 0, lastProg: G.t, harp: null, line: null,
+    ten: 0, wasTaut: false, rocks: [], reefs: [], creatures: [], popups: [], parts: [], rings: [], spawnCool: 0.5, shake: 0,
+    hitstop: 0, cur: i === 3 ? [0, 150] : [0, 0] });
+  G.boat = { x: sp.x, y: sp.y, vx: 0, vy: 0, a: -Math.PI / 2, hp: 100, cool: 0 };
+  G.cam.x = sp.x; G.cam.y = sp.y; G.cam.z = 1;
+  makeLevel(i);
+  if (i === 4) G.creatures.push(mkKraken());
+  else for (const k in STAGES[i].cap) for (let n = 0; n < STAGES[i].cap[k]; n++) spawnOne(k);
+}
+function startGame() {
+  audioInit();
+  Object.assign(G, { score: 0, rams: 0, lands: 0, eels: 0, topSpeed: 0, elapsed: 0, combo: 0, comboT: -9 });
+  startStage(0);
+}
+function endGame() {
+  G.mode = 'end';
+  if (G.score > G.best) { G.best = G.score; try { localStorage.setItem('whaleline_best', String(G.best)); } catch (e) { /* storage optional */ } }
+  const rows = [['Rams', G.rams], ['Serpents / crabs / kraken landed', G.lands], ['Eels', G.eels], ['Top speed', Math.round(G.topSpeed) + ' px/s'],
+    ['Time', fmtTime(G.elapsed)], ['Score', G.score], ['Best score', G.best]];
+  document.getElementById('stats').innerHTML = rows.map(r => `<tr><td>${r[0]}</td><td><b>${r[1]}</b></td></tr>`).join('');
+}
+function togglePause() { if (G.mode === 'play') G.mode = 'pause'; else if (G.mode === 'pause') G.mode = 'play'; }
+
+/* ---------- update ---------- */
+function update(dt) {
+  const B = G.boat;
+  G.elapsed += dt;
+  const tx = G.cam.x + (mouse.x - W / 2) / G.cam.z, ty = G.cam.y + (mouse.y - H / 2) / G.cam.z;
+  B.a += clamp(angDiff(B.a, Math.atan2(ty - B.y, tx - B.x)), -3 * dt, 3 * dt);
+  const hx = Math.cos(B.a), hy = Math.sin(B.a);
+  if (dist(tx, ty, B.x, B.y) > 25 && B.vx * hx + B.vy * hy < 130) { B.vx += hx * 160 * dt; B.vy += hy * 160 * dt; }
+  B.vx += G.cur[0] * 1.2 * dt; B.vy += G.cur[1] * 1.2 * dt;
+  const fk = Math.exp(-1.2 * dt); B.vx *= fk; B.vy *= fk;
+  B.x += B.vx * dt; B.y += B.vy * dt;
+  if (B.x < 24) { B.x = 24; B.vx = Math.abs(B.vx) * 0.5; } else if (B.x > WW - 24) { B.x = WW - 24; B.vx = -Math.abs(B.vx) * 0.5; }
+  if (B.y < 24) { B.y = 24; B.vy = Math.abs(B.vy) * 0.5; } else if (B.y > WH - 24) { B.y = WH - 24; B.vy = -Math.abs(B.vy) * 0.5; }
+  B.cool -= dt;
+  for (const c of G.creatures) {
+    if (c.dead) continue;
+    c.cool -= dt; c.rc -= dt;
+    if (c.sub > 0) c.sub -= dt;
+    if (c.k === 'kraken') { updKraken(c, dt); continue; }
+    aiCreature(c, dt);
+    c.x += (c.vx + G.cur[0] * 0.6) * dt; c.y += (c.vy + G.cur[1] * 0.6) * dt;
+  }
+  updLine(dt);
+  const ln = G.line;
+  if (ln) {
+    ln.taut = false; ln.pull = 0;
+    ropeSolve(ln); ropeSolve(ln);
+    G.ten += ((ln.taut ? clamp(0.25 + ln.pull / 120, 0, 1) : 0) - G.ten) * Math.min(1, dt * 14);
+    G.tugT -= dt;
+    if (ln.taut && !G.wasTaut && G.tugT <= 0) {
+      G.tugT = 0.3; burst(B.x, B.y, 8, '#e6f7ff', 120, 0.4, 2); noise(0.18, 0.25, 900, 0.7);
+      tone(170, 0.16, 'sawtooth', 0.14, 95); G.shake = Math.max(G.shake, 3);
+    }
+    G.wasTaut = ln.taut;
+  } else { G.ten *= Math.exp(-dt * 10); G.wasTaut = false; }
+  collideRocks(); collideCreatures(); krakenBoat();
+  updHarp(dt); maintain(dt); checkStage();
+  const sp = Math.hypot(B.vx, B.vy);
+  if (sp > G.topSpeed) G.topSpeed = sp;
+  if (sp > 40 && G.parts.length < 500 && Math.random() < Math.min(1, sp / 300))
+    G.parts.push({ x: B.x - hx * 12 + rnd(-3, 3), y: B.y - hy * 12 + rnd(-3, 3), vx: 0, vy: 0, life: 0.6, max: 0.6, color: '#d6f2ff', size: 2.5 });
+  if (sp > 240 && G.t > G.whooshT) { G.whooshT = G.t + 0.16; noise(0.16, 0.04 + sp / 420 * 0.1, 400 + sp * 2, 0.9); }
+  if (AC && creakG) {
+    creakG.gain.setTargetAtTime(G.line ? G.ten * 0.16 : 0, AC.currentTime, 0.05);
+    creakO.frequency.setTargetAtTime(55 + G.ten * 120 + sp * 0.05, AC.currentTime, 0.05);
+  }
+  if (B.hp <= 0 && G.mode === 'play') {
+    G.mode = 'dead'; G.timer = 0.9; G.shake = 14;
+    if (G.line) { G.line.c.tied = false; G.line = null; }
+    G.harp = null;
+    popup(B.x, B.y - 24, 'SUNK', '#ff6a5a', 26); burst(B.x, B.y, 30, '#d6f2ff', 260, 0.8, 3); tone(110, 0.7, 'sawtooth', 0.3, 30);
+  }
+}
+function updCam(dt) {
+  const B = G.boat, C = G.cam, sp = Math.hypot(B.vx, B.vy);
+  const k = 1 - Math.exp(-dt * 5);
+  C.x += (B.x + B.vx * 0.3 - C.x) * k; C.y += (B.y + B.vy * 0.3 - C.y) * k;
+  C.x = clamp(C.x, 400, WW - 400); C.y = clamp(C.y, 250, WH - 250);
+  C.z += (1 - 0.12 * clamp((sp - 180) / 260, 0, 1) - C.z) * (1 - Math.exp(-dt * 2));
+  G.shake *= Math.exp(-dt * 10); if (G.shake < 0.1) G.shake = 0;
+}
+function step(dt) {
+  if (G.mode !== 'pause') G.t += dt;
+  updFx(dt);
+  if (G.mode === 'clear') { G.timer -= dt; if (G.timer <= 0) { if (G.stage < 4) startStage(G.stage + 1); else endGame(); } updCam(dt); return; }
+  if (G.mode === 'dead') { G.timer -= dt; if (G.timer <= 0) startStage(G.stage); updCam(dt); return; }
+  if (G.mode !== 'play') return;
+  if (G.hitstop > 0) { G.hitstop -= dt; return; }
+  if (G.card > 0) G.card -= dt;
+  update(dt);
+  updCam(dt);
+}
+
+/* ---------- render ---------- */
+function compassTarget() {
+  if (G.stage === 3) return LIGHT;
+  if (G.mode !== 'play') return null;
+  if (G.stage === 4) { const k = G.creatures.find(c => c.k === 'kraken' && !c.dead); return k && !k.tied ? k : null; }
+  let best = null, bd = 1e9;
+  for (const c of G.creatures) {
+    if (c.dead || c.tied || c.k !== KIND[G.stage]) continue;
+    const d = dist(c.x, c.y, G.boat.x, G.boat.y);
+    if (d < bd) { bd = d; best = c; }
+  }
+  return best;
+}
+function render() {
+  const z = G.cam.z, B = G.boat, sh = G.shake;
+  const sx = sh > 0 ? rnd(-sh, sh) : 0, sy = sh > 0 ? rnd(-sh, sh) : 0;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#02080f'; ctx.fillRect(0, 0, W, H);
+  ctx.setTransform(z, 0, 0, z, W / 2 - G.cam.x * z + sx, H / 2 - G.cam.y * z + sy);
+  ctx.fillStyle = '#0d3a63'; ctx.fillRect(0, 0, WW, WH);
+  ctx.strokeStyle = 'rgba(150,210,255,0.14)'; ctx.lineWidth = 2; ctx.beginPath();
+  for (const s of streaks) { ctx.moveTo(s.x, s.y); ctx.lineTo(s.x + s.l, s.y + s.l * 0.12); }
+  ctx.stroke();
+  for (const r of G.reefs) {
+    ctx.fillStyle = 'rgba(140,225,205,0.2)'; ctx.strokeStyle = 'rgba(200,255,240,0.35)'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, TAU); ctx.fill(); ctx.stroke();
+  }
+  if (G.cur[1]) {
+    ctx.strokeStyle = 'rgba(180,230,255,0.2)'; ctx.lineWidth = 3; ctx.beginPath();
+    for (let y = (G.t * 90) % 120 - 120; y < WH; y += 120) for (let x = 60; x < WW; x += 150) { ctx.moveTo(x - 10, y); ctx.lineTo(x, y + 12); ctx.lineTo(x + 10, y); }
+    ctx.stroke();
+  }
+  for (const r of G.rocks) {
+    ctx.fillStyle = '#1d2d33'; ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#34484f'; ctx.beginPath(); ctx.arc(r.x - r.r * 0.25, r.y - r.r * 0.25, r.r * 0.5, 0, TAU); ctx.fill();
+  }
+  if (G.stage === 3) {
+    ctx.fillStyle = `rgba(255,220,120,${0.15 + 0.15 * (0.5 + 0.5 * Math.sin(G.t * 2))})`; ctx.beginPath(); ctx.arc(LIGHT.x, LIGHT.y, 160, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#e9e4d6'; ctx.fillRect(LIGHT.x - 10, LIGHT.y - 30, 20, 40);
+    ctx.fillStyle = '#ffd45c'; ctx.beginPath(); ctx.arc(LIGHT.x, LIGHT.y - 34, 9, 0, TAU); ctx.fill();
+  }
+  for (const c of G.creatures) { if (c.k === 'kraken') drawKraken(c); else drawCreature(c); }
+  const ln = G.line, h = G.harp;
+  if (h) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(B.x, B.y); ctx.lineTo(h.x, h.y); ctx.stroke();
+    ctx.fillStyle = '#ffe9b0'; ctx.beginPath(); ctx.arc(h.x, h.y, 4, 0, TAU); ctx.fill();
+  }
+  if (ln) {
+    const c = ln.c, d = dist(B.x, B.y, c.x, c.y) || 1, ux = (c.x - B.x) / d, uy = (c.y - B.y) / d;
+    const sag = d < ln.L ? Math.min(40, (ln.L - d) * 0.5) : 0, mx = (B.x + c.x) / 2, my = (B.y + c.y) / 2;
+    ctx.strokeStyle = `rgb(255,${Math.round(255 - 200 * G.ten)},${Math.round(255 - 210 * G.ten)})`;
+    ctx.lineWidth = 1.8 + G.ten * 1.6; ctx.beginPath(); ctx.moveTo(B.x, B.y);
+    ctx.quadraticCurveTo(mx - uy * sag, my + ux * sag, c.x, c.y); ctx.stroke();
+  }
+  ctx.save(); ctx.translate(B.x, B.y); ctx.rotate(B.a);
+  ctx.fillStyle = '#d99a55'; ctx.strokeStyle = '#4a2a14'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(15, 0); ctx.lineTo(-9, -8); ctx.lineTo(-5, 0); ctx.lineTo(-9, 8); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#7a4a24'; ctx.fillRect(-4, -1.5, 6, 3);
+  ctx.restore();
+  for (const r of G.rings) {
+    const u = r.t / r.dur;
+    ctx.globalAlpha = 1 - u; ctx.strokeStyle = r.color; ctx.lineWidth = 3; ctx.setLineDash([6, 6]);
+    ctx.beginPath(); ctx.arc(r.src.x, r.src.y, r.r0 + (r.r1 - r.r0) * u, 0, TAU); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+  }
+  for (const p of G.parts) { ctx.globalAlpha = clamp(p.life / p.max, 0, 1); ctx.fillStyle = p.color; ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size); }
+  ctx.globalAlpha = 1; ctx.textAlign = 'center';
+  for (const p of G.popups) { ctx.globalAlpha = clamp(p.life / p.max, 0, 1); ctx.fillStyle = p.color; ctx.font = `bold ${p.size}px sans-serif`; ctx.fillText(p.text, p.x, p.y); }
+  ctx.globalAlpha = 1;
+  const tg = compassTarget();
+  if (tg) {
+    const a = Math.atan2(tg.y - B.y, tg.x - B.x);
+    ctx.save(); ctx.translate(B.x + Math.cos(a) * 60, B.y + Math.sin(a) * 60); ctx.rotate(a);
+    ctx.fillStyle = 'rgba(255,211,138,0.85)'; ctx.beginPath(); ctx.moveTo(9, 0); ctx.lineTo(-6, -6); ctx.lineTo(-6, 6); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  drawHUD();
+}
+function drawHUD() {
+  const S = STAGES[G.stage], B = G.boat;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(2,12,24,0.6)'; ctx.fillRect(10, 10, 530, 66);
+  ctx.fillStyle = '#ffd38a'; ctx.font = 'bold 13px sans-serif'; ctx.fillText(`STAGE ${G.stage + 1}/5 · ${S.name.toUpperCase()}`, 20, 28);
+  ctx.fillStyle = '#ffffff'; ctx.font = 'bold 16px sans-serif'; ctx.fillText(S.obj, 20, 48);
+  const frac = clamp(G.prog / S.goal, 0, 1);
+  ctx.fillStyle = 'rgba(255,255,255,0.15)'; ctx.fillRect(20, 57, 330, 8);
+  ctx.fillStyle = '#ffd38a'; ctx.fillRect(20, 57, 330 * frac, 8);
+  ctx.fillStyle = '#ffffff'; ctx.font = 'bold 14px sans-serif';
+  ctx.fillText(G.stage === 3 ? Math.floor(frac * 100) + '%' : Math.min(S.goal, Math.floor(G.prog)) + ' / ' + S.goal, 362, 66);
+  ctx.textAlign = 'right'; ctx.fillStyle = '#ffffff'; ctx.font = 'bold 18px monospace';
+  ctx.fillText('SCORE ' + String(G.score).padStart(6, '0'), W - 14, 30);
+  ctx.font = '13px monospace'; ctx.fillStyle = '#9fe8ff'; ctx.fillText('TIME ' + fmtTime(G.elapsed), W - 14, 48);
+  if (G.combo > 1 && G.t - G.comboT < 2.5) { ctx.fillStyle = '#ffd38a'; ctx.fillText('COMBO x' + G.combo, W - 14, 66); }
+  if (G.line) { ctx.fillStyle = '#ffffff'; ctx.font = 'bold 13px sans-serif'; ctx.fillText('LINE ' + Math.round(G.line.L) + 'px' + (G.line.c.tiredS ? '  TIRED' : ''), W - 14, H - 14); }
+  ctx.textAlign = 'left'; ctx.fillStyle = '#c9d8e0'; ctx.font = 'bold 12px sans-serif'; ctx.fillText('HULL', 14, H - 30);
+  const planks = Math.ceil(clamp(B.hp, 0, 100) / 20);
+  for (let i = 0; i < 5; i++) { ctx.fillStyle = i < planks ? '#c98a4b' : '#2a2520'; ctx.fillRect(14 + i * 26, H - 24, 22, 14); }
+  ctx.textAlign = 'center';
+  if (G.card > 0 && G.mode === 'play') {
+    ctx.globalAlpha = clamp(G.card, 0, 1);
+    ctx.fillStyle = '#ffd38a'; ctx.font = 'bold 34px sans-serif'; ctx.fillText(`STAGE ${G.stage + 1}: ${S.name.toUpperCase()}`, W / 2, H / 2 - 20);
+    ctx.fillStyle = '#ffffff'; ctx.font = '18px sans-serif'; ctx.fillText(S.obj, W / 2, H / 2 + 12);
+    ctx.globalAlpha = 1;
+  }
+  if (G.mode === 'dead') { ctx.fillStyle = 'rgba(120,0,0,0.35)'; ctx.fillRect(0, 0, W, H); ctx.fillStyle = '#ffffff'; ctx.font = 'bold 30px sans-serif'; ctx.fillText('SUNK: restarting stage', W / 2, H / 2); }
+  if (G.mode === 'clear') { ctx.fillStyle = '#ffd38a'; ctx.font = 'bold 30px sans-serif'; ctx.fillText(G.stage === 4 ? 'THE KRAKEN IS LANDED' : 'STAGE CLEAR', W / 2, H / 2); }
+}
+function syncOv() { for (const k in ovs) ovs[k].classList.toggle('hide', G.mode !== k); }
+
+/* ---------- input, layout, loop ---------- */
+function fit() {
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  cv.style.width = Math.floor(W * s) + 'px'; cv.style.height = Math.floor(H * s) + 'px';
+}
+window.addEventListener('resize', fit); fit();
+window.addEventListener('mousemove', e => { const r = cv.getBoundingClientRect(); mouse.x = (e.clientX - r.left) * W / r.width; mouse.y = (e.clientY - r.top) * H / r.height; });
+window.addEventListener('mousedown', e => {
+  if (e.button === 2) { keys.reel = true; return; }
+  if (e.button !== 0) return;
+  if (G.mode === 'title') startGame();
+  else if (G.mode === 'play' && !G.harp && !G.line) throwHarp();
+});
+window.addEventListener('mouseup', e => { if (e.button === 2) keys.reel = false; });
+window.addEventListener('contextmenu', e => e.preventDefault());
+window.addEventListener('keydown', e => {
+  const k = e.key;
+  if (k === ' ' || k === 'Enter') {
+    e.preventDefault();
+    if (G.mode === 'title') startGame(); else if (k === ' ' && G.mode === 'play') cutLine(false);
+  } else if (k === 'Escape' || k === 'p' || k === 'P') togglePause();
+  else if (k === 'r' || k === 'R') { if (G.mode === 'end') startGame(); }
+  else if (k === '`' || e.code === 'Backquote') {
+    if (G.mode === 'play' || G.mode === 'clear' || G.mode === 'dead') { if (G.stage < 4) startStage(G.stage + 1); else endGame(); }
+  }
+});
+
+try { G.best = Number(localStorage.getItem('whaleline_best')) || 0; } catch (e) { /* storage optional */ }
+startStage(0); G.mode = 'title';
+let last = performance.now();
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dt = clamp((now - last) / 1000, 0, 0.05); last = now;
+  try { step(dt); render(); syncOv(); } catch (err) { console.error(err); }
+}
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
