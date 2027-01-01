@@ -331,7 +331,18 @@ function popEnemy(e, perfect) {
 function updateEnemies(dt) {
   const B = G.B, aggroR = G.noiseT > 0 ? 30 : 16;
   for (const e of enemies) {
-    if (e.dead || e.kind === 'target') continue;
+    if (e.dead) continue;
+    if (e.kind === 'target') {   // cue: periodic faint glimmer + soft panned chime
+      e.breathT -= dt;
+      const dx = e.x - P.x, dz = e.z - P.z, d = Math.hypot(dx, dz) || 1e-3;
+      if (e.breathT <= 0) {
+        e.breathT = rnd(2, 3.2); e.glimT = 0.6;
+        SFX.chime(clamp((dx * Math.cos(P.yaw) - dz * Math.sin(P.yaw)) / d, -1, 1), clamp(1.2 - d / 30, 0.15, 1));
+      }
+      e.glimT = Math.max(0, (e.glimT || 0) - dt);
+      e.mat.color.set(0x66ffff); e.mat.opacity = 0.08 + 0.5 * e.glimT / 0.6;
+      continue;
+    }
     e.coat -= dt; e.cool -= dt; e.printT -= dt; e.hitCd -= dt; e.checkT -= dt;
     e.breathT -= dt; e.dripT -= dt; e.lightT -= dt;
     const dx = P.x - e.x, dz = P.z - e.z, d = Math.hypot(dx, dz) || 1e-3;
@@ -636,6 +647,7 @@ function tone(wave, f0, f1, dur, gain, p = 0) {
   const t = envelope(g, gain, dur); o.start(t); o.stop(t + dur);
 }
 const SFX = {
+  chime: (p = 0, v = 1) => { tone('sine', 1320, 1250, 0.35, 0.22 * v, p); tone('sine', 1980, 1900, 0.2, 0.08 * v, p); },
   shoot: () => { tone('sine', 220, 55, 0.18, 0.9); noise(0.05, 'highpass', 2500, 0.35); },
   splat: (p = 1) => { noise(0.2, 'lowpass', 700 * p + 300, 0.9); tone('sine', 150 * p + 60, 45, 0.18, 0.5); },
   pop: () => { noise(0.6, 'lowpass', 1400, 1); tone('triangle', 130, 30, 0.5, 0.9); },
