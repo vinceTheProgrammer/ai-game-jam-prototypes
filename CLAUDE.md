@@ -15,6 +15,7 @@ Goal: many cheap playable prototypes; user playtests and picks one to lock in.
 - Haiku builds everything (Opus was tested: ~25% fewer tokens but not a meaningfully better prototype, and it weighs more on usage).
 - 3D prototypes may load three.js from a CDN via importmap (the only allowed lib).
 - Playtest verdicts (round 3): Salt Herd = chore; Hurdle Hurl = fast-paced chore; Valley Line = generic endless-runner copy; Lantern Fling = awkward controls; Signal Surfer = strongest (music+flow) but too precise for an arbitrary target. Round 1-2: only Oak Fling fun (fling + visible growth); Murex intuitive but boring.
+- Playtest picks (rounds 5-6): Bell, Frequency, Zid, Meter, Route 93 (plus earlier Oak Fling, Signal Surfer, Foundry Blade, Bounce Duel). Common thread: one strong physical/perceptual verb with a twist on an established feel (time-freeze radius, tuning what's solid, launching with a wall, rhythm-as-combat, mirror-only threat).
 - Lessons: avoid pure maintenance/upkeep loops (chores); avoid copying a genre's template; precision demands must feel fair and meaningful (clear, readable targets); give the player choices with depth (risk/reward, positioning, combos) while keeping the entry instant.
 - Mature/combat/violent themes are welcome. Three.js CDN pinned to 0.185.0 (matches local copy used for testing).
 
