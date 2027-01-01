@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LUNA 23</title>
 <style>
-html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#d8f4ff;font-family:"Courier New",Consolas,monospace;user-select:none}
+html,body{overflow:hidden;margin:0;height:100%;overflow:hidden;background:#000;color:#d8f4ff;font-family:"Courier New",Consolas,monospace;user-select:none}
 canvas{display:block}
 .abs{position:fixed;pointer-events:none}
 #cross{left:50%;top:50%;width:16px;height:16px;margin:-8px 0 0 -8px;border:1px solid rgba(255,255,255,.55);border-radius:50%;box-sizing:border-box;display:none}
@@ -20,10 +20,10 @@ canvas{display:block}
 @keyframes pop{0%{opacity:0;transform:translateY(20px)}15%{opacity:1}100%{opacity:0;transform:translateY(-50px)}}
 #red{left:0;top:0;right:0;bottom:0;background:radial-gradient(transparent 45%,rgba(255,40,0,.9));opacity:0}
 #fade{left:0;top:0;right:0;bottom:0;background:#000;opacity:0}
-#overlay{left:0;top:0;right:0;bottom:0;pointer-events:auto;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(0,0,0,.72);text-align:center}
+#overlay{position:fixed;z-index:5;left:0;top:0;right:0;bottom:0;pointer-events:auto;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(0,0,0,.72);text-align:center}
 #overlay h1{font-size:64px;letter-spacing:.3em;margin:0 0 12px;font-weight:normal;color:#eaf8ff}
 #overlay p{margin:6px;font-size:15px;color:#b9d8e6;max-width:760px}
-#end{left:0;top:0;right:0;bottom:0;display:none;flex-direction:column;align-items:center;justify-content:flex-end;padding-bottom:8vh;text-align:center;background:linear-gradient(transparent 35%,rgba(0,0,0,.75));font-size:16px}
+#end{z-index:5;left:0;top:0;right:0;bottom:0;display:none;flex-direction:column;align-items:center;justify-content:flex-end;padding-bottom:8vh;text-align:center;background:linear-gradient(transparent 35%,rgba(0,0,0,.75));font-size:16px}
 #end h2{font-weight:normal;letter-spacing:.3em;font-size:40px;margin:0 0 10px}
 </style>
 <script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.185.0/build/three.module.js"}}</script>
@@ -555,6 +555,7 @@ window.addEventListener('contextmenu', (e) => e.preventDefault());
 window.addEventListener('keydown', (e) => {
   if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) jumpQ = true; }
   if (e.code === 'KeyR' && state === 'end') startRun();
+  if (state === 'title' && (e.code === 'Space' || e.code === 'Enter')) { initAudio(); startRun(); }
   keys[e.code] = true;
 });
 window.addEventListener('keyup', (e) => { keys[e.code] = false; });
