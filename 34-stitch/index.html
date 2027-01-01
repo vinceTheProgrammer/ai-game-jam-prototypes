@@ -1,0 +1,674 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>STITCH</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #120d16; }
+  canvas { position: fixed; left: 0; top: 0; display: block; cursor: crosshair; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+(() => {
+// ---------- setup and constants ----------
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720;
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+const SEG = 6, NEEDLE_R = 5, MIN_AREA = 1800, QUEEN_AREA = 20000, MAX_LEN0 = 900, MAX_STEP = 150;
+const STAGES = [
+  { name: 'Moths', quota: 20, types: ['moth'], fab: ['#2c4a63', '#3a6184', 'check'] },
+  { name: 'Beetles', quota: 30, types: ['moth', 'beetle'], fab: ['#6a3a4e', '#81506a', 'dots'] },
+  { name: 'Scissors', quota: 40, types: ['moth', 'beetle', 'scissors'], fab: ['#3b5a38', '#4f7649', 'stripes'] },
+  { name: 'Pins & Spiders', quota: 50, types: ['pin', 'spider', 'moth'], fab: ['#5d4a2a', '#76603a', 'diamonds'] },
+  { name: 'Everything', quota: 60, types: ['moth', 'beetle', 'scissors', 'pin', 'spider'], fab: ['#3a3566', '#4d4785', 'plaid'] },
+  { name: 'Queen Moth', quota: 12, types: [], fab: ['#4a2450', '#62306a', 'check'] },
+];
+const CAPS = { moth: 30, beetle: 5, scissors: 2, pin: 7, spider: 3 };
+const HP = { moth: 1, beetle: 2, scissors: 1, pin: Infinity, spider: 1, queen: 12 };
+const HIT_R = { moth: 10, beetle: 15, scissors: 12, pin: 7, spider: 14, queen: 45 };
+const COL = { moth: '#f1e6cf', beetle: '#2f8f62', scissors: '#e6ecff', pin: '#ff4d6d', spider: '#3a2a2a', queen: '#f8e2ff' };
+
+let scale = 1, offX = 0, offY = 0;
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  scale = Math.min(w / W, h / H);
+  offX = (w - W * scale) / 2; offY = (h - H * scale) / 2;
+  cv.width = Math.round(w * DPR); cv.height = Math.round(h * DPR);
+  cv.style.width = w + 'px'; cv.style.height = h + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- helpers ----------
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const ease = x => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
+const wrap = a => { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; };
+function segHit(ax, ay, bx, by, cx, cy, dx, dy) {
+  const rx = bx - ax, ry = by - ay, sx = dx - cx, sy = dy - cy;
+  const den = rx * sy - ry * sx;
+  if (Math.abs(den) < 1e-9) return null;
+  const qx = cx - ax, qy = cy - ay;
+  const t = (qx * sy - qy * sx) / den, u = (qx * ry - qy * rx) / den;
+  if (t < 0 || t > 1 || u < 0 || u > 1) return null;
+  return { x: ax + rx * t, y: ay + ry * t };
+}
+function segDist(px, py, A, B) {
+  const vx = B.x - A.x, vy = B.y - A.y, L2 = vx * vx + vy * vy;
+  const t = L2 ? clamp(((px - A.x) * vx + (py - A.y) * vy) / L2, 0, 1) : 0;
+  return Math.hypot(px - (A.x + vx * t), py - (A.y + vy * t));
+}
+function polyArea(p) {
+  let s = 0;
+  for (let i = 0, j = p.length - 1; i < p.length; j = i++) s += (p[j].x + p[i].x) * (p[j].y - p[i].y);
+  return Math.abs(s) / 2;
+}
+function pointInPoly(x, y, p) {
+  let inside = false;
+  for (let i = 0, j = p.length - 1; i < p.length; j = i++) {
+    const a = p[i], b = p[j];
+    if ((a.y > y) !== (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
+}
+function loadBest() { try { return Number(localStorage.getItem('stitch_best')) || 0; } catch (e) { return 0; } }
+function saveBest() { try { localStorage.setItem('stitch_best', String(best)); } catch (e) { /* storage unavailable */ } }
+
+// ---------- audio (WebAudio, synthesized) ----------
+let AC = null, master = null;
+function ensureAudio() {
+  try {
+    if (!AC) { AC = new (window.AudioContext || window.webkitAudioContext)(); master = AC.createGain(); master.gain.value = 0.3; master.connect(AC.destination); }
+    if (AC.state === 'suspended') AC.resume();
+  } catch (e) { AC = null; }
+}
+function tone(f1, f2, dur, type, vol, delay = 0) {
+  if (!AC) return;
+  const t = AC.currentTime + delay, o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(f1, t); o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t + dur + 0.05);
+}
+function noise(dur, vol, hp) {
+  if (!AC) return;
+  const n = Math.floor(AC.sampleRate * dur), buf = AC.createBuffer(1, n, AC.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+  const s = AC.createBufferSource(), f = AC.createBiquadFilter(), g = AC.createGain();
+  f.type = 'highpass'; f.frequency.value = hp; g.gain.value = vol;
+  s.buffer = buf; s.connect(f); f.connect(g); g.connect(master); s.start();
+}
+const SFX = {
+  zip(n) { const b = 200 + n * 60; tone(b * 0.6, b * 1.9, 0.28, 'sawtooth', 0.16); tone(b * 1.2, b * 2.4, 0.18, 'triangle', 0.1, 0.02); },
+  snip() { noise(0.12, 0.3, 3000); tone(2400, 900, 0.08, 'square', 0.06); },
+  pop() { tone(600, 1200, 0.08, 'sine', 0.22); },
+  hurt() { tone(220, 60, 0.35, 'sawtooth', 0.28); noise(0.15, 0.2, 800); },
+  web() { tone(900, 300, 0.2, 'triangle', 0.12); },
+  crack() { noise(0.06, 0.3, 1500); },
+  cue() { tone(440, 880, 0.3, 'triangle', 0.2); },
+};
+
+// ---------- state ----------
+let state = 'title', stateT = 0, stage = 0;
+let score = 0, best = loadBest(), loopCount = 0, bestCombo = 0, kills = 0, lastCombo = 0;
+let needle = { x: 200, y: 360, h: 0, spd: 300 };
+let trail = [{ x: 200, y: 360 }];
+let maxLen = MAX_LEN0, curMax = MAX_LEN0;
+let hp = 4, invuln = 0, slowT = 0, hitstop = 0, shake = 0, flash = 0;
+let patchCinch = 0, spawnT = 1;
+let enemies = [], blobs = [], parts = [], pops = [], loopsVis = [];
+let msg = '', msgSub = '', msgT = 0;
+const mouse = { x: 640, y: 360, down: false };
+
+function pop(text, x, y, col, size) { pops.push({ text, x, y, life: 1.1, col, size }); }
+function burst(x, y, col, n, spd = 220) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * 6.283, s = Math.random() * spd;
+    parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.5 + Math.random() * 0.4, max: 0.9, col, r: 1.5 + Math.random() * 3 });
+  }
+  if (parts.length > 400) parts.splice(0, parts.length - 400);
+}
+
+// ---------- enemies ----------
+function spawnAt(type, x, y) {
+  const wa = Math.random() * 6.283;
+  const e = { type, x, y, wa, vx: Math.cos(wa) * 60, vy: Math.sin(wa) * 60, t: Math.random() * 6, c: 0, hp: HP[type],
+    yankT: 0, yx: 0, yy: 0, dead: false, gone: false, cd: 0, tgt: null, windT: 0, shootT: rnd(1, 2.5), aim: 0, sumT: 2, scT: 6 };
+  if (type === 'pin') { e.vx = 0; e.vy = 0; }
+  enemies.push(e);
+  return e;
+}
+function freePos(minD) {
+  let p = { x: 640, y: 360 };
+  for (let i = 0; i < 40; i++) {
+    p = { x: rnd(60, W - 60), y: rnd(60, H - 60) };
+    if (Math.hypot(p.x - needle.x, p.y - needle.y) > minD) break;
+  }
+  return p;
+}
+function edgePos() {
+  const s = Math.floor(Math.random() * 4);
+  return s === 0 ? { x: rnd(40, W - 40), y: 30 } : s === 1 ? { x: rnd(40, W - 40), y: H - 30 } : s === 2 ? { x: 30, y: rnd(40, H - 40) } : { x: W - 30, y: rnd(40, H - 40) };
+}
+// turn toward ang at most `turn` rad/s; near the arena walls, steer back toward the center
+function steer(e, ang, turn, spd, sd) {
+  if (!(e.x > 50 && e.x < W - 50 && e.y > 50 && e.y < H - 50)) ang = Math.atan2(H / 2 - e.y, W / 2 - e.x);
+  const h = Math.atan2(e.vy, e.vx);
+  const nh = h + clamp(wrap(ang - h), -turn * sd, turn * sd);
+  e.vx = Math.cos(nh) * spd; e.vy = Math.sin(nh) * spd;
+  e.x = clamp(e.x + e.vx * sd, 10, W - 10); e.y = clamp(e.y + e.vy * sd, 10, H - 10);
+}
+function flock(e, sd) {
+  let ax = 0, ay = 0, cx = 0, cy = 0, sx = 0, sy = 0, k = 0;
+  for (const o of enemies) {
+    if (o === e || o.type !== 'moth' || o.yankT > 0) continue;
+    const dx = o.x - e.x, dy = o.y - e.y, d2 = dx * dx + dy * dy;
+    if (d2 < 4900) {
+      ax += o.vx; ay += o.vy; cx += o.x; cy += o.y; k++;
+      if (d2 < 500) { sx -= dx; sy -= dy; }
+    }
+  }
+  if (k) {
+    e.vx += ((ax / k - e.vx) * 0.8 + (cx / k - e.x) * 0.6 + sx * 4) * sd;
+    e.vy += ((ay / k - e.vy) * 0.8 + (cy / k - e.y) * 0.6 + sy * 4) * sd;
+  }
+  e.wa += (Math.random() - 0.5) * 3 * sd;
+  e.vx += Math.cos(e.wa) * 50 * sd; e.vy += Math.sin(e.wa) * 50 * sd;
+  if (e.x < 60 || e.x > W - 60 || e.y < 60 || e.y > H - 60) { e.vx += (W / 2 - e.x) * 0.9 * sd; e.vy += (H / 2 - e.y) * 0.9 * sd; }
+  const sp = Math.hypot(e.vx, e.vy) || 1, tgt = clamp(sp, 55, 95);
+  e.vx = e.vx / sp * tgt; e.vy = e.vy / sp * tgt;
+  e.x = clamp(e.x + e.vx * sd, 10, W - 10); e.y = clamp(e.y + e.vy * sd, 10, H - 10);
+}
+// scissors hunt the nearest thread point; touching thread cuts it
+function scissors(e, sd) {
+  e.cd = Math.max(0, e.cd - sd);
+  e.tgt = null;
+  let bd = 600;
+  if (e.cd <= 0) for (const p of trail) { const d = Math.hypot(p.x - e.x, p.y - e.y); if (d < bd) { bd = d; e.tgt = p; } }
+  e.wa += (Math.random() - 0.5) * 2 * sd;
+  const ang = e.tgt ? Math.atan2(e.tgt.y - e.y, e.tgt.x - e.x) : e.wa;
+  steer(e, ang, 4, e.tgt ? 130 : 70, sd);
+  if (e.cd <= 0) cutCheck(e);
+}
+function cutCheck(e) {
+  const L = trail.length;
+  let bj = -1, bd = 9;
+  for (let j = 0; j < L; j++) {
+    const d = segDist(e.x, e.y, trail[j], j + 1 < L ? trail[j + 1] : needle);
+    if (d < bd) { bd = d; bj = j; }
+  }
+  if (bj < 0) return;
+  trail = trail.slice(bj + 1);
+  if (!trail.length) trail = [{ x: needle.x, y: needle.y }];
+  e.cd = 1.6; e.tgt = null;
+  pop('SNIP', e.x, e.y - 18, '#ffd6e6', 18);
+  burst(e.x, e.y, '#ffd6e6', 10, 200);
+  SFX.snip(); shake = Math.max(shake, 6);
+}
+// spider telegraphs a shot (aim line + glow) before firing a sticky blob
+function spider(e, sd) {
+  e.wa += (Math.random() - 0.5) * 1.5 * sd;
+  steer(e, e.wa, 1, 26, sd);
+  if (e.windT > 0) {
+    e.windT -= sd;
+    if (e.windT <= 0) {
+      blobs.push({ x: e.x, y: e.y, vx: Math.cos(e.aim) * 200, vy: Math.sin(e.aim) * 200, life: 3 });
+      SFX.web();
+    }
+  } else {
+    e.shootT -= sd;
+    if (e.shootT <= 0) { e.windT = 0.7; e.shootT = 2.8; e.aim = Math.atan2(needle.y - e.y, needle.x - e.x); }
+  }
+}
+// queen drifts, summons moth swarms and scissors
+function queen(e, sd) {
+  e.x = 640 + 260 * Math.sin(e.t * 0.25); e.y = 340 + 110 * Math.sin(e.t * 0.5);
+  e.sumT -= sd; e.scT -= sd;
+  if (e.sumT <= 0) {
+    e.sumT = 4.5;
+    if (enemies.filter(o => o.type === 'moth').length < 26) for (let i = 0; i < 4; i++) spawnAt('moth', e.x + Math.cos(i * 1.57) * 80, e.y + Math.sin(i * 1.57) * 80);
+    pop('SWARM', e.x, e.y - 90, '#ffd0ff', 24);
+  }
+  if (e.scT <= 0) {
+    e.scT = 9;
+    if (enemies.filter(o => o.type === 'scissors').length < 3) { const p = edgePos(); spawnAt('scissors', p.x, p.y); }
+    pop('SCISSORS!', e.x, e.y - 90, '#ffe9a8', 24);
+  }
+}
+function updateEnemies(sd) {
+  for (const e of enemies) {
+    if (e.yankT > 0) {
+      // yank: pulled into the loop's centroid, then removed if it died
+      e.yankT -= sd;
+      const k = Math.min(1, 12 * sd);
+      e.x += (e.yx - e.x) * k; e.y += (e.yy - e.y) * k;
+      if (e.yankT <= 0 && e.dead) { e.gone = true; burst(e.x, e.y, COL[e.type], 14); SFX.pop(); }
+      continue;
+    }
+    e.t += sd;
+    if (e.type === 'moth') flock(e, sd);
+    else if (e.type === 'beetle') { e.wa += (Math.random() - 0.5) * 1.5 * sd; steer(e, e.wa, 0.7, 34, sd); }
+    else if (e.type === 'scissors') scissors(e, sd);
+    else if (e.type === 'spider') spider(e, sd);
+    else if (e.type === 'queen') queen(e, sd);
+  }
+  enemies = enemies.filter(e => !e.gone);
+}
+function updateBlobs(sd) {
+  for (const b of blobs) {
+    b.x += b.vx * sd; b.y += b.vy * sd; b.life -= sd;
+    if (b.life > 0 && Math.hypot(b.x - needle.x, b.y - needle.y) < 10) { slowT = 1; b.life = 0; SFX.web(); burst(b.x, b.y, '#ffffff', 6, 120); }
+  }
+  blobs = blobs.filter(b => b.life > 0 && b.x > -20 && b.x < W + 20 && b.y > -20 && b.y < H + 20);
+}
+function hurt() {
+  hp--; invuln = 1; shake = 14; hitstop = 0.05;
+  SFX.hurt(); burst(needle.x, needle.y, '#ff5a5a', 16, 260);
+  pop('-1', needle.x, needle.y - 24, '#ff7070', 26);
+}
+function checkContacts() {
+  if (invuln > 0) return false;
+  for (const e of enemies) {
+    if (e.type === 'scissors' || e.yankT > 0) continue;
+    if (Math.hypot(e.x - needle.x, e.y - needle.y) < HIT_R[e.type] + NEEDLE_R) { hurt(); return true; }
+  }
+  return false;
+}
+
+// ---------- thread and loops ----------
+function threadLen() {
+  let s = 0;
+  for (let i = 0; i < trail.length; i++) {
+    const b = i < trail.length - 1 ? trail[i + 1] : needle;
+    s += Math.hypot(b.x - trail[i].x, b.y - trail[i].y);
+  }
+  return s;
+}
+// newest segment (last sample -> needle) vs older segments, skipping the last 12
+function checkLoops() {
+  const L = trail.length, p0 = trail[L - 1], p1 = needle;
+  for (let j = L - 14; j >= 0; j--) {
+    const A = trail[j], B = trail[j + 1];
+    const P = segHit(A.x, A.y, B.x, B.y, p0.x, p0.y, p1.x, p1.y);
+    if (!P) continue;
+    const poly = [P];
+    for (let k = j + 1; k < L; k++) poly.push(trail[k]);
+    poly.push({ x: p1.x, y: p1.y });
+    const area = polyArea(poly);
+    if (area > MIN_AREA) { closeLoop(poly, area); return; }
+  }
+}
+function closeLoop(poly, area) {
+  const big = area > QUEEN_AREA;
+  let cx = 0, cy = 0;
+  for (const p of poly) { cx += p.x; cy += p.y; }
+  cx /= poly.length; cy /= poly.length;
+  const inside = enemies.filter(e => !e.dead && e.type !== 'pin' && (e.type !== 'queen' || big) && pointInPoly(e.x, e.y, poly));
+  const n = inside.length;
+  let gained = 0, got = 0, perfect = n >= 2;
+  for (const e of inside) {
+    e.c++; patchCinch++;
+    gained += 50 * n;
+    e.yankT = 0.2; e.yx = cx; e.yy = cy;
+    if (e.c >= e.hp) { e.dead = true; kills++; got++; gained += 100 * n; }
+    else { perfect = false; if (e.type === 'beetle') SFX.crack(); }
+  }
+  score += gained;
+  if (score > best) { best = score; saveBest(); }
+  if (n > bestCombo) bestCombo = n;
+  lastCombo = n; loopCount++;
+  loopsVis.push({ poly, cx, cy, t: 0, n });
+  hitstop = n >= 6 ? 0.08 : n >= 4 ? 0.06 : n >= 2 ? 0.04 : 0;
+  shake = Math.max(shake, Math.min(22, 3 + n * 2.5));
+  flash = Math.min(0.5, 0.08 * n);
+  SFX.zip(n);
+  if (got) SFX.pop();
+  if (gained) pop(`+${gained}`, cx, cy - 10, '#ffe680', 22);
+  if (n >= 2) pop(`x${n}`, cx, cy - 44, '#ff8fb1', 36);
+  if (perfect) pop('PERFECT', cx, cy - 84, '#9fe7ff', 30);
+  burst(cx, cy, n >= 4 ? '#ffd86b' : '#ff9fc0', 8 + n * 3, 260);
+  needle.spd = 120; // impact recoil, re-accelerates
+  trail = [{ x: needle.x, y: needle.y }]; // thread behind the loop is consumed
+}
+
+// ---------- flow ----------
+function resetWave() {
+  needle.x = 200; needle.y = 360; needle.h = 0; needle.spd = 300;
+  trail = [{ x: needle.x, y: needle.y }];
+  curMax = maxLen; hp = 4; invuln = 1; slowT = 0; patchCinch = 0; spawnT = 1.2;
+  enemies = []; blobs = [];
+  const st = STAGES[stage];
+  if (stage === 5) spawnAt('queen', 640, 340);
+  else for (const t of st.types) for (let i = 0; i < (t === 'moth' ? 4 : 2); i++) { const p = freePos(260); spawnAt(t, p.x, p.y); }
+}
+function restartWave() { resetWave(); msg = 'RESTART'; msgSub = ''; msgT = 0.6; }
+function startStage() {
+  maxLen = MAX_LEN0 + MAX_STEP * stage;
+  state = 'play'; stateT = 0;
+  msg = stage < 5 ? `PATCH ${stage + 1}: ${STAGES[stage].name.toUpperCase()}` : 'FINALE: QUEEN MOTH';
+  msgSub = stage < 5 ? `Cinch ${STAGES[stage].quota} times to stitch this patch` : 'Cinch her 12 times. Only big loops hold her.';
+  msgT = 2.2;
+  resetWave();
+}
+function startGame() {
+  ensureAudio();
+  score = 0; loopCount = 0; bestCombo = 0; kills = 0; lastCombo = 0; stage = 0;
+  startStage();
+}
+function stageClear() {
+  state = 'clear'; stateT = 0;
+  for (const e of enemies) burst(e.x, e.y, '#ffd86b', 8, 160);
+  enemies = []; blobs = [];
+  msg = stage < 5 ? 'PATCH STITCHED' : 'QUEEN MOTH FALLS';
+  msgSub = ''; msgT = 2.4;
+  SFX.cue();
+}
+function endGame() {
+  state = 'ending'; stateT = 0;
+  if (score > best) { best = score; }
+  saveBest();
+}
+function spawnTick(sd, st) {
+  spawnT -= sd;
+  if (spawnT > 0) return;
+  spawnT = Math.max(0.7, 1.6 - 0.2 * stage);
+  const t = st.types[Math.floor(Math.random() * st.types.length)];
+  if (enemies.length >= 16 || enemies.filter(e => e.type === t).length >= CAPS[t]) return;
+  const p = freePos(240), n = t === 'moth' ? 3 : 1;
+  for (let i = 0; i < n; i++) spawnAt(t, p.x + rnd(-25, 25), p.y + rnd(-25, 25));
+}
+function simulate(sd) {
+  const st = STAGES[stage];
+  const haste = mouse.down && curMax > 0;
+  curMax = haste ? Math.max(0, curMax - 120 * sd) : Math.min(maxLen, curMax + 60 * sd);
+
+  // steering: smooth turn toward the cursor, soft bounce off the walls
+  const rate = haste ? 7.5 : 5.5, margin = haste ? 130 : 90;
+  needle.spd += ((haste ? 510 : 300) * (slowT > 0 ? 0.5 : 1) - needle.spd) * Math.min(1, 6 * sd);
+  let want = needle.h;
+  const mx = mouse.x - needle.x, my = mouse.y - needle.y;
+  if (mx * mx + my * my > 16) want = Math.atan2(my, mx);
+  const toC = Math.atan2(H / 2 - needle.y, W / 2 - needle.x);
+  if ((needle.x < margin || needle.x > W - margin || needle.y < margin || needle.y > H - margin) && Math.cos(needle.h - toC) < 0) want = toC;
+  needle.h += clamp(wrap(want - needle.h), -rate * sd, rate * sd);
+  needle.x = clamp(needle.x + Math.cos(needle.h) * needle.spd * sd, 8, W - 8);
+  needle.y = clamp(needle.y + Math.sin(needle.h) * needle.spd * sd, 8, H - 8);
+
+  // sample the thread every SEG px, then cap its length
+  let a = trail[trail.length - 1];
+  let d = Math.hypot(needle.x - a.x, needle.y - a.y);
+  while (d >= SEG) {
+    a = { x: a.x + (needle.x - a.x) / d * SEG, y: a.y + (needle.y - a.y) / d * SEG };
+    trail.push(a);
+    d = Math.hypot(needle.x - a.x, needle.y - a.y);
+  }
+  let len = threadLen();
+  while (trail.length > 1 && len > curMax) { len -= Math.hypot(trail[1].x - trail[0].x, trail[1].y - trail[0].y); trail.shift(); }
+
+  checkLoops();
+  updateEnemies(sd);
+  updateBlobs(sd);
+  if (checkContacts() && hp <= 0) { restartWave(); return; }
+  if (st.types.length) spawnTick(sd, st);
+  invuln = Math.max(0, invuln - sd);
+  slowT = Math.max(0, slowT - sd);
+  if (patchCinch >= st.quota) stageClear();
+}
+function update(dt) {
+  stateT += dt;
+  if (msgT > 0) msgT -= dt;
+  shake = shake > 0.05 ? shake * Math.exp(-9 * dt) : 0;
+  flash = Math.max(0, flash - dt * 4);
+  for (const p of parts) { p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= Math.exp(-3 * dt); p.vy *= Math.exp(-3 * dt); }
+  parts = parts.filter(p => p.life > 0);
+  for (const p of pops) { p.life -= dt; p.y -= 40 * dt; }
+  pops = pops.filter(p => p.life > 0);
+  for (const v of loopsVis) v.t += dt;
+  loopsVis = loopsVis.filter(v => v.t < 0.3);
+  if (state === 'title' || state === 'ending') return;
+  if (state === 'clear') {
+    if (stateT > 2.4) { if (stage < 5) { stage++; startStage(); } else endGame(); }
+    return;
+  }
+  let sd = dt;
+  if (hitstop > 0) { hitstop -= dt; sd = 0; }
+  simulate(sd);
+}
+
+// ---------- rendering ----------
+function txt(s, x, y, size, col, align = 'left') {
+  ctx.font = `bold ${size}px Georgia, serif`;
+  ctx.textAlign = align;
+  ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+  ctx.strokeText(s, x, y);
+  ctx.fillStyle = col; ctx.fillText(s, x, y);
+}
+function bar(x, y, w, h, p, col) {
+  ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = col; ctx.fillRect(x, y, w * clamp(p, 0, 1), h);
+}
+function drawFabric(f) {
+  const [a, b, k] = f, s = 40;
+  ctx.fillStyle = a; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = b; ctx.strokeStyle = b;
+  if (k === 'check') {
+    for (let y = 0; y < H; y += s) for (let x = ((y / s) % 2) * s; x < W; x += s * 2) ctx.fillRect(x, y, s, s);
+  } else if (k === 'dots') {
+    for (let y = 20; y < H; y += s) for (let x = 20 + ((y / s) % 2) * 20; x < W; x += s) { ctx.beginPath(); ctx.arc(x, y, 6, 0, 6.283); ctx.fill(); }
+  } else if (k === 'stripes') {
+    ctx.lineWidth = s * 0.4;
+    for (let x = -H; x < W; x += s * 1.5) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + H * 0.5, H); ctx.stroke(); }
+  } else if (k === 'diamonds') {
+    ctx.lineWidth = 3;
+    for (let x = -H; x < W + H; x += s * 2) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + H, H); ctx.moveTo(x + H, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  } else {
+    ctx.globalAlpha = 0.35;
+    for (let x = 0; x < W; x += s * 2) ctx.fillRect(x, 0, s, H);
+    for (let y = 0; y < H; y += s * 2) ctx.fillRect(0, y, W, s * 0.6);
+    ctx.globalAlpha = 1;
+  }
+}
+function drawMoth(sc, e) {
+  ctx.rotate(Math.atan2(e.vy, e.vx)); ctx.scale(sc, sc);
+  const flap = Math.sin(e.t * 22) * 0.5;
+  ctx.fillStyle = COL[e.type]; ctx.strokeStyle = '#7a5a2a'; ctx.lineWidth = 1.2 / sc * 1.5;
+  for (const s of [-1, 1]) {
+    ctx.save(); ctx.rotate(s * (0.4 + flap));
+    ctx.beginPath(); ctx.ellipse(0, s * 7, 4.5, 9, 0, 0, 6.283); ctx.fill(); ctx.stroke();
+    ctx.restore();
+  }
+  ctx.beginPath(); ctx.ellipse(0, 0, 2.5, 6, 0, 0, 6.283); ctx.fill(); ctx.stroke();
+}
+function drawEnemy(e) {
+  ctx.save(); ctx.translate(e.x, e.y);
+  ctx.lineCap = 'round';
+  if (e.type === 'moth') drawMoth(1, e);
+  else if (e.type === 'queen') {
+    drawMoth(5, e);
+    if (e.sumT < 0.8) { ctx.strokeStyle = 'rgba(255,220,120,0.8)'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(0, 0, 60 + (0.8 - e.sumT) * 120, 0, 6.283); ctx.stroke(); }
+  } else if (e.type === 'beetle') {
+    ctx.rotate(Math.atan2(e.vy, e.vx));
+    ctx.fillStyle = e.c ? '#3aa57a' : COL.beetle; ctx.strokeStyle = '#14382b'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.ellipse(0, 0, 15, 12, 0, 0, 6.283); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-14, 0); ctx.lineTo(14, 0); ctx.stroke();
+    if (e.c > 0) { // shell cracks after the first cinch
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(-6, -10); ctx.lineTo(-2, -2); ctx.lineTo(-7, 4); ctx.moveTo(5, -9); ctx.lineTo(3, 1); ctx.lineTo(8, 8); ctx.stroke();
+    }
+  } else if (e.type === 'scissors') {
+    ctx.rotate(Math.atan2(e.vy, e.vx));
+    const open = e.tgt && e.cd <= 0 ? 0.5 + 0.3 * Math.sin(e.t * 30) : 0.15 + 0.1 * Math.sin(e.t * 12);
+    ctx.strokeStyle = COL.scissors; ctx.lineWidth = 3;
+    for (const s of [-1, 1]) {
+      ctx.beginPath(); ctx.moveTo(-2, 0); ctx.lineTo(16, s * (2 + open * 10)); ctx.stroke();
+      ctx.beginPath(); ctx.arc(-7, s * 6, 4, 0, 6.283); ctx.stroke();
+    }
+  } else if (e.type === 'pin') {
+    ctx.strokeStyle = COL.pin; ctx.lineWidth = 2; // permanent danger ring
+    ctx.globalAlpha = 0.6 + 0.3 * Math.sin(e.t * 4);
+    ctx.beginPath(); ctx.arc(0, 0, 11 + 2 * Math.sin(e.t * 4), 0, 6.283); ctx.stroke();
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = COL.pin; ctx.beginPath(); ctx.arc(0, 0, 5, 0, 6.283); ctx.fill();
+  } else if (e.type === 'spider') {
+    ctx.strokeStyle = '#5a4040'; ctx.lineWidth = 2;
+    for (let i = 0; i < 8; i++) {
+      const a = i * Math.PI / 4 + Math.sin(e.t * 8 + i) * 0.25;
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(Math.cos(a) * 15, Math.sin(a) * 15); ctx.stroke();
+    }
+    ctx.fillStyle = COL.spider; ctx.beginPath(); ctx.arc(0, 0, 8, 0, 6.283); ctx.fill();
+    if (e.windT > 0) { // wind-up: glow grows, aim line shows the shot
+      const k = 1 - e.windT / 0.7;
+      ctx.fillStyle = `rgba(255,80,120,${0.25 + 0.5 * k})`; ctx.beginPath(); ctx.arc(0, 0, 8 + 10 * k, 0, 6.283); ctx.fill();
+      ctx.setLineDash([4, 6]); ctx.strokeStyle = 'rgba(255,80,120,0.9)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(Math.cos(e.aim) * 200, Math.sin(e.aim) * 200); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+  ctx.restore();
+  if (e.type === 'scissors' && e.tgt && e.cd <= 0 && Math.hypot(e.tgt.x - e.x, e.tgt.y - e.y) < 220) {
+    ctx.save(); ctx.setLineDash([3, 6]); ctx.strokeStyle = 'rgba(255,90,90,0.8)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(e.x, e.y); ctx.lineTo(e.tgt.x, e.tgt.y); ctx.stroke(); ctx.restore();
+  }
+}
+function drawLoops() {
+  for (const v of loopsVis) {
+    const p = v.t, k = p < 0.08 ? 1 : 1 - ease((p - 0.08) / 0.2);
+    const col = v.n >= 4 ? '255,214,107' : '255,143,177';
+    ctx.beginPath();
+    v.poly.forEach((q, i) => { const x = v.cx + (q.x - v.cx) * k, y = v.cy + (q.y - v.cy) * k; if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
+    ctx.closePath();
+    ctx.fillStyle = p < 0.08 ? 'rgba(255,255,255,0.85)' : `rgba(${col},${0.35 * k})`;
+    ctx.fill();
+    ctx.strokeStyle = `rgba(${col},${0.9 * k})`; ctx.lineWidth = 3; ctx.stroke();
+  }
+}
+function drawThread() {
+  const n = trail.length;
+  ctx.lineCap = 'round';
+  for (let i = 0; i < n; i++) {
+    const a = trail[i], b = i < n - 1 ? trail[i + 1] : needle, f = (i + 1) / n;
+    ctx.strokeStyle = `hsla(${200 + 50 * f}, 85%, ${45 + 35 * f}%, ${0.2 + 0.7 * f})`;
+    ctx.lineWidth = 2 + 4 * f;
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  }
+}
+function drawNeedle() {
+  if (invuln > 0 && Math.floor(invuln * 12) % 2 === 0) return;
+  ctx.save(); ctx.translate(needle.x, needle.y); ctx.rotate(needle.h);
+  if (mouse.down && curMax > 0) { ctx.shadowColor = '#7ef'; ctx.shadowBlur = 18; }
+  ctx.fillStyle = slowT > 0 ? '#bfe6ff' : '#f2f2f2';
+  ctx.beginPath(); ctx.moveTo(12, 0); ctx.lineTo(-8, -4.5); ctx.lineTo(-10, 0); ctx.lineTo(-8, 4.5); ctx.closePath(); ctx.fill();
+  ctx.shadowBlur = 0; ctx.fillStyle = '#333';
+  ctx.beginPath(); ctx.ellipse(-2, 0, 2.4, 1.1, 0, 0, 6.283); ctx.fill();
+  ctx.restore();
+}
+function drawWorld() {
+  drawFabric(STAGES[state === 'title' ? 0 : stage].fab);
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 2; ctx.setLineDash([8, 6]);
+  ctx.strokeRect(10, 10, W - 20, H - 20); ctx.setLineDash([]);
+  drawLoops();
+  for (const b of blobs) {
+    ctx.fillStyle = 'rgba(255,255,255,0.9)'; ctx.beginPath(); ctx.arc(b.x, b.y, 7, 0, 6.283); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.4)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(b.x, b.y, 11, 0, 6.283); ctx.stroke();
+  }
+  for (const e of enemies) drawEnemy(e);
+  drawThread();
+  drawNeedle();
+  for (const p of parts) { ctx.globalAlpha = clamp(p.life / p.max, 0, 1); ctx.fillStyle = p.col; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.283); ctx.fill(); }
+  ctx.globalAlpha = 1;
+  for (const p of pops) { ctx.globalAlpha = clamp(p.life, 0, 1); txt(p.text, p.x, p.y, p.size, p.col, 'center'); }
+  ctx.globalAlpha = 1;
+}
+function drawHUD() {
+  const st = STAGES[stage];
+  txt(`${stage < 5 ? 'PATCH ' + (stage + 1) + ' / 5' : 'FINALE'} · ${st.name}`, 24, 34, 20, '#fff4d6');
+  bar(24, 50, 260, 10, patchCinch / st.quota, '#ffd86b');
+  txt(`CINCHES ${Math.min(patchCinch, st.quota)} / ${st.quota}`, 296, 60, 16, '#fff4d6');
+  for (let i = 0; i < 4; i++) { ctx.fillStyle = i < hp ? '#ff6b8a' : '#444'; ctx.beginPath(); ctx.arc(30 + i * 22, 84, 7, 0, 6.283); ctx.fill(); }
+  bar(24, 100, 260, 8, curMax / maxLen, '#7fd3ff');
+  txt('THREAD', 296, 109, 14, '#cfe9ff');
+  if (mouse.down && curMax > 0) txt('HASTE', 24, 134, 16, '#9ff');
+  txt(`SCORE ${score}`, 1256, 34, 22, '#fff', 'right');
+  txt(`BEST ${best}`, 1256, 60, 16, '#ffe9a8', 'right');
+  if (lastCombo > 0) txt(`LAST LOOP x${lastCombo}`, 1256, 84, 16, '#ff9fc0', 'right');
+  if (msgT > 0) {
+    ctx.globalAlpha = Math.min(1, msgT * 2);
+    txt(msg, 640, 300, 56, '#fff4d6', 'center');
+    if (msgSub) txt(msgSub, 640, 345, 22, '#e8dcc8', 'center');
+    ctx.globalAlpha = 1;
+  }
+}
+function drawTitle() {
+  ctx.fillStyle = 'rgba(10,6,14,0.55)'; ctx.fillRect(0, 0, W, H);
+  txt('STITCH', 640, 300, 110, '#ffe9a8', 'center');
+  txt('Steer with the mouse · hold LMB for haste · click or Enter to start', 640, 370, 24, '#f3e9f7', 'center');
+}
+function drawEnding() {
+  ctx.fillStyle = '#1b1420'; ctx.fillRect(0, 0, W, H);
+  txt('QUILT STITCHED', 640, 90, 60, '#ffe9a8', 'center');
+  STAGES.forEach((st, i) => {
+    const x = 324 + (i % 3) * 216, y = 120 + Math.floor(i / 3) * 166;
+    ctx.save();
+    ctx.beginPath(); ctx.rect(x, y, 200, 150); ctx.clip();
+    ctx.translate(x, y); ctx.scale(200 / W, 150 / H);
+    drawFabric(st.fab);
+    ctx.restore();
+    ctx.save(); ctx.strokeStyle = '#f5e6c8'; ctx.lineWidth = 2; ctx.setLineDash([6, 5]);
+    ctx.strokeRect(x + 5, y + 5, 190, 140); ctx.restore();
+  });
+  txt(`Score ${score}   ·   Best ${best}`, 640, 500, 26, '#fff4d6', 'center');
+  txt(`Biggest combo x${bestCombo}   ·   Loops closed ${loopCount}   ·   Kills ${kills}`, 640, 540, 22, '#e8dcc8', 'center');
+  txt('Press R to replay', 640, 600, 24, '#9fe7ff', 'center');
+}
+function render() {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.fillStyle = '#120d16'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(DPR * scale, 0, 0, DPR * scale, DPR * offX, DPR * offY);
+  if (state === 'ending') { drawEnding(); return; }
+  ctx.save();
+  if (shake > 0) ctx.translate(rnd(-shake, shake), rnd(-shake, shake));
+  drawWorld();
+  ctx.restore();
+  if (flash > 0) { ctx.fillStyle = `rgba(255,255,255,${flash})`; ctx.fillRect(0, 0, W, H); }
+  if (state === 'title') { drawTitle(); return; }
+  drawHUD();
+}
+
+// ---------- input ----------
+cv.addEventListener('pointermove', e => { mouse.x = (e.clientX - offX) / scale; mouse.y = (e.clientY - offY) / scale; });
+cv.addEventListener('pointerdown', e => {
+  if (e.button !== 0) return;
+  mouse.down = true; ensureAudio();
+  if (state === 'title') startGame();
+});
+window.addEventListener('pointerup', () => { mouse.down = false; });
+window.addEventListener('blur', () => { mouse.down = false; });
+window.addEventListener('contextmenu', e => e.preventDefault());
+window.addEventListener('keydown', e => {
+  ensureAudio();
+  if (state === 'title' && (e.key === 'Enter' || e.key === ' ')) startGame();
+  if (state === 'ending' && (e.key === 'r' || e.key === 'R')) startGame();
+});
+
+// ---------- main loop: rAF scheduled first, dt clamped, each frame guarded ----------
+let last = performance.now(), errShown = false;
+function frame(now) {
+  requestAnimationFrame(frame);
+  try {
+    const dt = clamp((now - last) / 1000, 0, 0.05);
+    last = now;
+    update(dt);
+    render();
+  } catch (err) {
+    if (!errShown) { errShown = true; console.error(err); }
+  }
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>STRATA</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden}
+body{display:flex;align-items:center;justify-content:center}
+canvas{display:block;width:min(100vw,calc(100vh*16/9));height:auto;aspect-ratio:16/9;cursor:none;user-select:none}
+</style>
+</head>
+<body>
+<canvas id="c" width="960" height="540"></canvas>
+<script>
+"use strict";
+// ===== Constants =====
+const W = 240, H = 135, N = W * H, CW = 960, CH = 540, S = 4; // S = screen px per cell
+const EMPTY = 0, SAND = 1, DIRT = 2, ROCK = 3, WATER = 4, BEDROCK = 5, RELIC = 6;
+const TICK = 1 / 60, DIG_TIME = 100, TREMORS = [20, 40, 60, 80], BEST_KEY = "strata_best";
+
+// ===== Canvas and buffers =====
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+ctx.imageSmoothingEnabled = false;
+const off = document.createElement("canvas"); off.width = W; off.height = H;
+const octx = off.getContext("2d");
+const img = octx.createImageData(W, H);
+const pix = new Uint32Array(img.data.buffer);
+const mat = new Uint8Array(N), rid = new Int16Array(N), stamp = new Uint32Array(N), vt = new Uint8Array(N);
+for (let i = 0; i < N; i++) vt[i] = (Math.random() * 16) | 0;
+let tick = 0;
+
+// Shade table: material x variation -> packed ABGR pixel
+const BASE = [[18, 14, 12], [196, 160, 92], [122, 86, 56], [112, 112, 122], [44, 116, 206], [58, 48, 42], [0, 0, 0], [0, 0, 0]];
+const SH = new Uint32Array(8 * 16);
+for (let m = 0; m < 8; m++) for (let k = 0; k < 16; k++) {
+  const b = BASE[m], d = (k - 8) * 4;
+  const c = (v) => Math.max(0, Math.min(255, v + d));
+  SH[m * 16 + k] = (0xFF000000 | (c(b[2]) << 16) | (c(b[1]) << 8) | c(b[0])) >>> 0;
+}
+
+// ===== Audio (WebAudio, synthesized) =====
+let AC = null, master = null, noiseBuf = null, hissG = null;
+function audioInit() {
+  if (AC) { if (AC.state === "suspended") AC.resume(); return; }
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    master = AC.createGain(); master.gain.value = 0.5; master.connect(AC.destination);
+    noiseBuf = AC.createBuffer(1, AC.sampleRate * 2, AC.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    // Continuous sand hiss: looped noise through a bandpass, gain follows moving sand
+    const src = AC.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+    const bp = AC.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = 2600; bp.Q.value = 0.7;
+    hissG = AC.createGain(); hissG.gain.value = 0;
+    src.connect(bp); bp.connect(hissG); hissG.connect(master); src.start();
+  } catch (e) { AC = null; }
+}
+function noise(t0, dur, f, type, vol, q) {
+  if (!AC) return;
+  const s = AC.createBufferSource(); s.buffer = noiseBuf;
+  const fl = AC.createBiquadFilter(); fl.type = type; fl.frequency.value = f; fl.Q.value = q;
+  const g = AC.createGain();
+  g.gain.setValueAtTime(vol, t0); g.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+  s.connect(fl); fl.connect(g); g.connect(master);
+  s.start(t0, Math.random()); s.stop(t0 + dur + 0.05);
+}
+function tone(t0, f0, f1, dur, vol, type) {
+  if (!AC) return;
+  const o = AC.createOscillator(); o.type = type || "sine";
+  o.frequency.setValueAtTime(f0, t0); o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t0 + dur);
+  const g = AC.createGain();
+  g.gain.setValueAtTime(vol, t0); g.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+  o.connect(g); g.connect(master); o.start(t0); o.stop(t0 + dur + 0.05);
+}
+const now = () => (AC ? AC.currentTime : 0);
+const sfx = {
+  chip(m) { const t = now(); noise(t, 0.05, m === ROCK ? 2400 : m === DIRT ? 900 : 600, "bandpass", 0.3, 1.2); tone(t, m === ROCK ? 1300 : 420, 180, 0.05, 0.06, "square"); },
+  swish() { noise(now(), 0.07, 900, "lowpass", 0.08, 0.7); },
+  crack() { const t = now(); tone(t, 950, 180, 0.18, 0.28, "sawtooth"); noise(t, 0.09, 3200, "highpass", 0.35, 0.5); },
+  shatter() { const t = now(); noise(t, 0.55, 1500, "bandpass", 0.6, 0.6); tone(t, 320, 50, 0.45, 0.3, "triangle"); },
+  deliver(v) { const t = now(), b = 330 + Math.min(v, 5000) / 12; tone(t, b, b * 1.5, 0.16, 0.18); tone(t + 0.09, b * 1.5, b * 2, 0.22, 0.16); },
+  tremor() { const t = now(); tone(t, 60, 38, 1.6, 0.35); noise(t, 1.6, 140, "lowpass", 0.3, 0.7); },
+  warn() { tone(now(), 38, 62, 1.6, 0.12); },
+  collapse() { const t = now(); noise(t, 1.4, 300, "lowpass", 0.7, 0.7); tone(t, 90, 28, 1.3, 0.4, "sine"); },
+  splash() { noise(now(), 0.22, 1100, "bandpass", 0.2, 0.8); },
+  cardUp() { const t = now(); tone(t, 392, 784, 0.25, 0.12, "triangle"); }
+};
+function setHiss(v) { if (hissG) hissG.gain.setTargetAtTime(Math.min(0.14, v * 0.14), AC.currentTime, 0.08); }
+
+// ===== Game state =====
+let state = "title", stateT = 0, digIndex = 0, digTimeLeft = DIG_TIME, digElapsed = 0, nextTremor = 0, warned = false;
+let relics = [], museum = [], carts = [], dig = null, lastResult = null;
+let runScore = 0, combo = 0, lastDeliverT = -99, sessionT = 0, best = 0;
+let runStats = { delivered: 0, cracked: 0, shattered: 0, digsDone: 0 };
+let hitStop = 0, shake = 0, flashA = 0, acc = 0, sandMovedFrame = 0, sandSmooth = 0, sfxT = 0, brushT = 0;
+let particles = [], popups = [];
+const mouse = { x: -999, y: -999, l: false, r: false };
+let lastT = 0;
+try { best = +(localStorage.getItem(BEST_KEY) || 0) || 0; } catch (e) { best = 0; }
+
+// ===== Helpers =====
+const rnd = (n) => Math.floor(Math.random() * n);
+const inB = (x, y) => x >= 0 && x < W && y >= 0 && y < H;
+function fill(x0, y0, x1, y1, m) {
+  for (let y = Math.max(0, y0); y < Math.min(H, y1); y++)
+    for (let x = Math.max(0, x0); x < Math.min(W, x1); x++) mat[y * W + x] = m;
+}
+// Carve a square-brush path through the grid (never touches bedrock)
+function carve(pts, r) {
+  for (let p = 0; p < pts.length - 1; p++) {
+    const [x0, y0] = pts[p], [x1, y1] = pts[p + 1];
+    const n = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0));
+    for (let s = 0; s <= n; s++) {
+      const x = Math.round(x0 + (x1 - x0) * s / n), y = Math.round(y0 + (y1 - y0) * s / n);
+      for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
+        const cx = x + dx, cy = y + dy;
+        if (cx > 1 && cx < W - 2 && cy > 0 && cy < H - 2 && mat[cy * W + cx] !== BEDROCK) mat[cy * W + cx] = EMPTY;
+      }
+    }
+  }
+}
+// Pre-sorted cell offsets (nearest first) for the tools
+function offs(r) {
+  const a = [];
+  for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
+    const d = dx * dx + dy * dy; if (d <= r * r) a.push([dx, dy, d]);
+  }
+  a.sort((p, q) => p[2] - q[2]);
+  return a;
+}
+const PICK = offs(5), BRUSH = offs(7);
+function colWater(x, y, h) {
+  let n = 0;
+  for (let cy = y; cy < y + h; cy++) if (inB(x, cy) && mat[cy * W + x] === WATER) n++;
+  return n;
+}
+function addRelic(x, y, w, h, value, name, col, kind) {
+  const r = { x, y, w, h, value, cracks: 0, cool: 0, flash: 0, still: 0, onSand: false, dead: false, idx: relics.length, name, col, kind };
+  relics.push(r);
+  for (let cy = y; cy < y + h; cy++) for (let cx = x; cx < x + w; cx++) { mat[cy * W + cx] = RELIC; rid[cy * W + cx] = r.idx + 1; }
+  return r;
+}
+function moveRelic(r, dx, dy) {
+  for (let cy = r.y; cy < r.y + r.h; cy++) for (let cx = r.x; cx < r.x + r.w; cx++) { const i = cy * W + cx; mat[i] = EMPTY; rid[i] = 0; }
+  r.x += dx; r.y += dy;
+  for (let cy = r.y; cy < r.y + r.h; cy++) for (let cx = r.x; cx < r.x + r.w; cx++) { const i = cy * W + cx; mat[i] = RELIC; rid[i] = r.idx + 1; }
+}
+function removeRelic(r) {
+  for (let cy = r.y; cy < r.y + r.h; cy++) for (let cx = r.x; cx < r.x + r.w; cx++) { const i = cy * W + cx; mat[i] = EMPTY; rid[i] = 0; }
+  relics[r.idx] = null; r.dead = true;
+}
+// Can relic be at (nx,ny)? Cells it already covers do not count against it.
+function canPlace(r, nx, ny) {
+  for (let cy = ny; cy < ny + r.h; cy++) for (let cx = nx; cx < nx + r.w; cx++) {
+    if (!inB(cx, cy)) return false;
+    if (cx >= r.x && cx < r.x + r.w && cy >= r.y && cy < r.y + r.h) continue;
+    const m = mat[cy * W + cx];
+    if (m !== EMPTY && m !== WATER) return false;
+  }
+  return true;
+}
+function popup(x, y, t, c) { popups.push({ x, y, t, c, life: 1.2 }); if (popups.length > 20) popups.shift(); }
+function burst(x, y, n, col, spd) {
+  for (let k = 0; k < n && particles.length < 600; k++) {
+    const a = Math.random() * Math.PI * 2, s = Math.random() * spd;
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 60, life: 0.5 + Math.random() * 0.5, col, g: 300 });
+  }
+}
+
+// ===== Digs: handcrafted generators (each comments its intended solution) =====
+// Solution: every relic sits in the sand pocket directly above the cart pit (x 40-71).
+// Brush (RMB) a shaft straight down from each relic into the pit; the sand drains in behind them.
+function gen1() {
+  fill(0, 20, W, 26, DIRT); fill(0, 26, W, 120, DIRT);
+  fill(30, 32, 170, 56, SAND);
+  fill(40, 100, 72, 120, EMPTY); fill(40, 120, 72, 121, BEDROCK);
+  carts.push({ x: 40, y: 100, w: 32, h: 20 });
+  addRelic(44, 38, 4, 4, 300, "Amphora", "#b8623a", "vase");
+  addRelic(60, 34, 4, 4, 300, "Mosaic Tile", "#e9dcc0", "tile");
+  addRelic(52, 46, 4, 4, 400, "Bronze Lamp", "#c9962e", "vase");
+  return { name: "Roman Villa", desc: "Brush a shaft down from each relic into the cart pit." };
+}
+// Solution: relic A sits in sand on rock shelf 1 (y 60-63). Pick a hole through the shelf at x 40-43,
+// then brush the dirt under it down into cart A. Relic B sits on shelf 2 (y 96-99): pick a hole at x 190-193,
+// then brush down through the dirt into cart B. Sand above each shelf pours through the hole with its relic.
+function gen2() {
+  fill(0, 20, W, 26, DIRT); fill(0, 26, W, 120, DIRT);
+  fill(20, 46, 120, 60, SAND); fill(0, 60, W, 64, ROCK);
+  fill(140, 80, W, 96, SAND); fill(0, 96, W, 100, ROCK);
+  fill(30, 104, 60, 120, EMPTY); fill(170, 104, 200, 120, EMPTY); fill(0, 120, W, 121, BEDROCK);
+  carts.push({ x: 30, y: 104, w: 30, h: 16 }, { x: 170, y: 104, w: 30, h: 16 });
+  addRelic(40, 52, 4, 4, 500, "Bronze Helm", "#b98a3e", "bronze");
+  addRelic(190, 86, 4, 4, 700, "Gold Torc", "#e8b830", "gold");
+  return { name: "Bronze Age", desc: "Pick the rock shelves open, then brush the dirt down." };
+}
+// Solution: brush open the dirt wall at x 88-91 (y 66-83). The released water spills onto the shelf and
+// pushes the urn right (water-wash rule) until it passes the gap at x 150 and drops into the cart.
+// Silver pendant is embedded in dirt at x 176: dig straight down into the cart.
+function gen3() {
+  fill(0, 20, W, 26, DIRT); fill(0, 26, W, 120, DIRT);
+  fill(40, 66, 88, 84, WATER);
+  fill(92, 66, 150, 84, EMPTY); fill(92, 84, 150, 88, DIRT);
+  fill(150, 84, 170, 112, EMPTY); fill(150, 112, 190, 120, EMPTY); fill(0, 120, W, 121, BEDROCK);
+  carts.push({ x: 150, y: 112, w: 40, h: 8 });
+  addRelic(100, 80, 4, 4, 600, "Clay Urn", "#a7764a", "urn");
+  addRelic(176, 92, 4, 4, 800, "Silver Pendant", "#d9dde6", "silver");
+  return { name: "Flooded Barrow", desc: "Open the water wall and let the flood wash the urn along." };
+}
+// Solution: the 45-degree shaft winds down-right, then down-left, into the cart. The fossil falls straight
+// and slides along the band. Brush the two sand plugs (38-45,44-49) and (68-79,80-85) that block the band.
+// The clay idol is walled in dirt at (26,56): pick it free so it drops into the band.
+function gen4() {
+  fill(0, 20, W, H - 2, DIRT);
+  carve([[20, 26], [54, 60], [88, 94], [70, 112]], 12);
+  fill(38, 44, 46, 50, SAND); fill(68, 80, 80, 86, SAND);
+  fill(0, 125, W, 126, BEDROCK);
+  carts.push({ x: 52, y: 114, w: 36, h: 10 });
+  addRelic(16, 24, 8, 4, 1500, "Great Fossil", "#d8ccaa", "fossil");
+  addRelic(26, 56, 4, 4, 400, "Clay Idol", "#9c7a4a", "idol");
+  return { name: "Fossil Bed", desc: "Guide the fossil down the winding shaft." };
+}
+// Solution: the sarcophagus starts in the top shaft under a sand ceiling and rides the 45-degree chamber.
+// Brush the dirt wall at x 62-65 (y 64-103): the water pocket behind it spills and shoves the sarcophagus past.
+// Gold idol I is in the chamber; idol II is walled in dirt at (76,60), so pick it into the chamber.
+// Tremors shake loose the sand ceiling to keep the flow going.
+function gen5() {
+  fill(0, 20, W, H - 2, DIRT);
+  carve([[27, 20], [27, 50], [80, 103], [80, 112]], 13);
+  fill(14, 20, 41, 30, SAND);
+  fill(62, 64, 66, 104, DIRT);
+  fill(50, 78, 62, 104, WATER);
+  fill(0, 126, W, 127, BEDROCK);
+  carts.push({ x: 62, y: 114, w: 36, h: 12 });
+  addRelic(21, 32, 12, 6, 5000, "Golden Sarcophagus", "#e2b23a", "sarco");
+  addRelic(36, 60, 4, 4, 1000, "Gold Idol", "#f0c44a", "idol");
+  addRelic(76, 60, 4, 4, 1000, "Gold Idol II", "#f0c44a", "idol");
+  return { name: "The Lost Tomb", desc: "Ride the chamber down. Mind the sand ceilings." };
+}
+const GENS = [gen1, gen2, gen3, gen4, gen5];
+
+function loadDig(i) {
+  mat.fill(EMPTY); rid.fill(0); relics = []; carts = []; particles = []; popups = [];
+  dig = GENS[i]();
+  fill(0, H - 2, W, H, BEDROCK); fill(0, 0, 2, H, BEDROCK); fill(W - 2, 0, W, H, BEDROCK);
+  dig.index = i; dig.total = relics.length; dig.delivered = 0; dig.intro = 2.5;
+  digTimeLeft = DIG_TIME; digElapsed = 0; nextTremor = 0; warned = false; acc = 0; sandSmooth = 0;
+}
+
+// ===== Simulation =====
+function updateRelics() {
+  for (let k = 0; k < relics.length; k++) {
+    const r = relics[k];
+    if (!r) continue;
+    let moved = false;
+    if (canPlace(r, r.x, r.y + 1)) { moveRelic(r, 0, 1); moved = true; }
+    else {
+      const s = ((tick + k) & 1) ? 1 : -1;
+      if (canPlace(r, r.x + s, r.y + 1)) { moveRelic(r, s, 1); moved = true; }
+      else if (canPlace(r, r.x - s, r.y + 1)) { moveRelic(r, -s, 1); moved = true; }
+      else if (tick % 6 === 0) {
+        // Water wash: water pressing on one side shoves the relic sideways
+        if (colWater(r.x - 1, r.y, r.h) >= 2 && canPlace(r, r.x + 1, r.y)) { moveRelic(r, 1, 0); moved = true; }
+        else if (colWater(r.x + r.w, r.y, r.h) >= 2 && canPlace(r, r.x - 1, r.y)) { moveRelic(r, -1, 0); moved = true; }
+        if (moved) { if (Math.random() < 0.3) sfx.splash(); }
+      }
+    }
+    r.still = moved ? 0 : r.still + TICK;
+    r.onSand = false;
+    for (let cx = r.x; cx < r.x + r.w && !r.onSand; cx++) if (inB(cx, r.y - 1) && mat[(r.y - 1) * W + cx] === SAND) r.onSand = true;
+    // Delivery into a cart zone (centre of relic inside the zone)
+    const mx = r.x + r.w / 2, my = r.y + r.h / 2;
+    for (const c of carts) if (mx >= c.x && mx < c.x + c.w && my >= c.y && my < c.y + c.h) { deliver(r); break; }
+  }
+}
+function simTick() {
+  tick++;
+  updateRelics();
+  for (let y = H - 2; y >= 0; y--) {
+    const row = y * W, evenTick = (tick & 1) === 0;
+    for (let k = 0; k < W; k++) {
+      const x = evenTick ? k : W - 1 - k, i = row + x, m = mat[i];
+      if (m === SAND) {
+        const b = i + W, mb = mat[b];
+        if (mb === EMPTY || mb === WATER) { mat[b] = SAND; mat[i] = mb; sandMovedFrame++; continue; }
+        const L = x > 0 ? b - 1 : -1, R = x < W - 1 ? b + 1 : -1;
+        const a = ((tick + x) & 1) ? L : R, c = a === L ? R : L;
+        let t = -1;
+        if (a >= 0 && (mat[a] === EMPTY || mat[a] === WATER)) t = a;
+        else if (c >= 0 && (mat[c] === EMPTY || mat[c] === WATER)) t = c;
+        if (t >= 0) { const tw = mat[t]; mat[t] = SAND; mat[i] = tw; sandMovedFrame++; }
+      } else if (m === WATER) {
+        if (stamp[i] === tick) continue;
+        const b = i + W;
+        if (mat[b] === EMPTY) { mat[b] = WATER; mat[i] = EMPTY; stamp[b] = tick; continue; }
+        const L = x > 0 && mat[i - 1] === EMPTY ? i - 1 : -1, R = x < W - 1 && mat[i + 1] === EMPTY ? i + 1 : -1;
+        let t = -1;
+        if (L >= 0 && R >= 0) t = ((tick + x) & 1) ? L : R; else t = L >= 0 ? L : R;
+        if (t >= 0) { mat[t] = WATER; mat[i] = EMPTY; stamp[t] = tick; }
+      }
+    }
+  }
+}
+
+// ===== Tools =====
+function crack(r) {
+  r.cracks++; r.cool = 0.7; r.flash = 1; r.value = Math.round(r.value * 0.5);
+  const px = (r.x + r.w / 2) * S, py = (r.y + r.h / 2) * S;
+  if (r.cracks >= 3) { shatter(r, px, py); return; }
+  if (r.cracks === 1) runStats.cracked++;
+  sfx.crack(); hitStop = 0.05; shake = Math.max(shake, 5); flashA = 0.35;
+  burst(px, py, 18, "#ff4a3a", 120); burst(px, py, 8, "#ffe07a", 160);
+  popup(px, py, "CRACK -50%", "#ff6a5a");
+}
+function shatter(r, px, py) {
+  removeRelic(r);
+  runStats.shattered++; combo = 0;
+  sfx.shatter(); hitStop = 0.07; shake = Math.max(shake, 12); flashA = 0.6;
+  burst(px, py, 60, "#ffd24a", 260); burst(px, py, 30, "#ffffff", 200);
+  popup(px, py, "SHATTERED", "#ff3a3a");
+}
+function deliver(r) {
+  const cracked = r.cracks > 0;
+  combo = (sessionT - lastDeliverT) < 25 ? combo + 1 : 1; lastDeliverT = sessionT;
+  const pts = Math.round(r.value * (1 + 0.2 * (combo - 1)));
+  runScore += pts; dig.delivered++; runStats.delivered++;
+  museum.push({ name: r.name, value: r.value, cracks: r.cracks, col: r.col, kind: r.kind, w: r.w, h: r.h });
+  removeRelic(r);
+  const px = (r.x + r.w / 2) * S, py = (r.y + r.h / 2) * S;
+  popup(px, py, "+" + pts, "#ffe07a");
+  if (combo > 1) popup(px, py - 22, "COMBO x" + combo, "#7fd3ff");
+  if (!cracked) popup(px, py - 44, "PERFECT", "#ff9bd6");
+  burst(px, py, 40, "#ffd24a", 140);
+  sfx.deliver(r.value);
+  if (r.value >= 500) { hitStop = 0.06; shake = Math.max(shake, 4); } else shake = Math.max(shake, 2);
+}
+function pick(cx, cy) {
+  let removed = 0, hitMat = -1;
+  for (const o of PICK) {
+    const x = cx + o[0], y = cy + o[1];
+    if (!inB(x, y)) continue;
+    const i = y * W + x, m = mat[i];
+    if (m === RELIC) { const r = relics[rid[i] - 1]; if (r && !r.dead && r.cool <= 0) crack(r); }
+    else if ((m === SAND || m === DIRT || m === ROCK) && removed < 30) {
+      mat[i] = EMPTY; removed++;
+      if (hitMat < 0 || m === ROCK) hitMat = m;
+      if (Math.random() < 0.15) burst(x * S + 2, y * S + 2, 1, m === SAND ? "#e6c88a" : m === DIRT ? "#8a5e3c" : "#9a9aa6", 50);
+    }
+  }
+  if (removed && sfxT <= 0) { sfx.chip(hitMat); sfxT = 0.07; }
+}
+function brush(cx, cy) {
+  let removed = 0;
+  for (const o of BRUSH) {
+    if (removed >= 6) break;
+    const x = cx + o[0], y = cy + o[1];
+    if (!inB(x, y)) continue;
+    const i = y * W + x, m = mat[i];
+    if (m === DIRT || m === SAND) { mat[i] = EMPTY; removed++; }
+  }
+  if (removed && brushT <= 0) { sfx.swish(); brushT = 0.09; }
+  // Nudge relics stuck for 8s+ when the brush touches them: shift 1 cell sideways
+  for (const r of relics) {
+    if (!r || r.still < 8) continue;
+    const rx = r.x + r.w / 2, ry = r.y + r.h / 2;
+    if (Math.hypot(rx - cx, ry - cy) > 7 + Math.max(r.w, r.h) / 2) continue;
+    if (canPlace(r, r.x + 1, r.y)) moveRelic(r, 1, 0);
+    else if (canPlace(r, r.x - 1, r.y)) moveRelic(r, -1, 0);
+    else continue;
+    r.still = 0; popup(rx * S, ry * S, "NUDGE", "#9fe3ff");
+  }
+}
+function applyTools() {
+  const mx = Math.floor(mouse.x / S), my = Math.floor(mouse.y / S);
+  if (mouse.l) pick(mx, my);
+  if (mouse.r) brush(mx, my);
+}
+function tremor() {
+  sfx.tremor(); shake = Math.max(shake, 8);
+  // Shake loose: random columns drop their exposed dirt into sand
+  for (let k = 0; k < 10; k++) {
+    const x = rnd(W);
+    for (let y = 21; y < H - 3; y++) {
+      const i = y * W + x;
+      if (mat[i] === DIRT && mat[i - W] === EMPTY) {
+        for (let j = 0; j < 3; j++) if (mat[i + j * W] === DIRT) mat[i + j * W] = SAND;
+        burst(x * S, y * S, 6, "#b8a080", 80);
+        break;
+      }
+    }
+  }
+}
+
+// ===== Flow =====
+function endDig(collapsed) {
+  const delivered = dig.delivered, total = dig.total;
+  const complete = delivered >= 2;
+  const bonus = (total > 0 && delivered === total) ? 500 : 0;
+  runScore += bonus;
+  runStats.digsDone++;
+  for (let i = 0; i < N; i++) if (mat[i] === RELIC) mat[i] = EMPTY; // uncollected relics are lost
+  relics = [];
+  lastResult = { name: dig.name, delivered, total, complete, collapsed, bonus };
+  if (collapsed) { hitStop = 0.08; shake = 12; sfx.collapse(); }
+  state = "card"; stateT = 0; setHiss(0);
+}
+function startRun() {
+  museum = []; runScore = 0; combo = 0; lastDeliverT = -99; sessionT = 0;
+  runStats = { delivered: 0, cracked: 0, shattered: 0, digsDone: 0 };
+  digIndex = 0; loadDig(0); state = "play"; stateT = 0; sfx.cardUp();
+}
+function nextDig() {
+  sfx.cardUp();
+  digIndex++;
+  if (digIndex >= GENS.length) {
+    state = "end"; stateT = 0; best = Math.max(best, runScore);
+    try { localStorage.setItem(BEST_KEY, String(best)); } catch (e) {}
+    return;
+  }
+  loadDig(digIndex); state = "play"; stateT = 0;
+}
+
+function update(dt) {
+  stateT += dt;
+  flashA = Math.max(0, flashA - dt * 2.5); shake = Math.max(0, shake - dt * 40);
+  sfxT = Math.max(0, sfxT - dt); brushT = Math.max(0, brushT - dt);
+  for (const r of relics) if (r) { r.cool = Math.max(0, r.cool - dt); r.flash = Math.max(0, r.flash - dt * 2); }
+  for (const p of particles) { p.vy += p.g * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
+  particles = particles.filter((p) => p.life > 0);
+  for (const p of popups) { p.y -= 30 * dt; p.life -= dt; }
+  popups = popups.filter((p) => p.life > 0);
+  sandSmooth += (sandMovedFrame - sandSmooth) * 0.25;
+  if (state !== "play") { setHiss(0); sandMovedFrame = 0; return; }
+  if (dig.intro > 0) dig.intro -= dt;
+  if (hitStop > 0) { hitStop -= dt; setHiss(sandSmooth / 400); sandMovedFrame = 0; return; }
+  sessionT += dt; digTimeLeft -= dt; digElapsed += dt;
+  if (nextTremor < TREMORS.length) {
+    const t = TREMORS[nextTremor];
+    if (!warned && digElapsed >= t - 2) { warned = true; sfx.warn(); }
+    if (digElapsed >= t) { tremor(); nextTremor++; warned = false; }
+  }
+  acc += dt;
+  let n = 0;
+  while (acc >= TICK && n < 3) { simTick(); acc -= TICK; n++; }
+  if (n === 3) acc = 0;
+  setHiss(sandSmooth / 400);
+  sandMovedFrame = 0;
+  applyTools();
+  if (state !== "play") return;
+  if (digTimeLeft <= 0) endDig(true);
+  else if (!relics.some((r) => r)) endDig(false);
+}
+
+// ===== Rendering =====
+function drawWorld() {
+  for (let i = 0; i < N; i++) {
+    let m = mat[i];
+    if (m === RELIC) m = EMPTY;
+    pix[i] = m === WATER ? SH[m * 16 + ((vt[i] + (tick >> 3)) & 15)] : SH[m * 16 + vt[i]];
+  }
+  octx.putImageData(img, 0, 0);
+  ctx.drawImage(off, 0, 0, CW, CH);
+  // Cart zones
+  const pulse = 0.5 + 0.5 * Math.sin(sessionT * 4);
+  for (const c of carts) {
+    ctx.fillStyle = `rgba(255,200,90,${0.08 + 0.08 * pulse})`;
+    ctx.fillRect(c.x * S, c.y * S, c.w * S, c.h * S);
+    ctx.strokeStyle = `rgba(255,200,90,${0.5 + 0.4 * pulse})`; ctx.lineWidth = 2;
+    ctx.strokeRect(c.x * S, c.y * S, c.w * S, c.h * S);
+    ctx.fillStyle = "#ffd27a"; ctx.font = "bold 12px monospace"; ctx.fillText("CART", c.x * S + 4, c.y * S + 2);
+  }
+  // Relics (drawn as rigid bodies; bob when resting on sand flows)
+  for (const r of relics) if (r) drawRelic(r);
+  // Cave-in cracks along the top
+  const k = 1 - Math.max(0, digTimeLeft) / DIG_TIME, warn = warned ? 1 : 0;
+  ctx.strokeStyle = warn ? "rgba(255,60,40,0.95)" : "rgba(210,150,90,0.6)";
+  ctx.lineWidth = 2 + warn;
+  ctx.beginPath();
+  const nC = 8 + Math.floor(k * 30);
+  for (let j = 0; j < nC; j++) {
+    const x = (j * 151 + 37) % CW;
+    const h = (8 + k * 34 + warn * 18) * (0.6 + 0.4 * Math.abs(Math.sin(j * 12.9898 + sessionT * 1.7)));
+    ctx.moveTo(x, 0); ctx.lineTo(x + (j % 2 ? 6 : -6), h * 0.5); ctx.lineTo(x + (j % 3 ? -3 : 4), h);
+  }
+  ctx.stroke();
+  for (const p of particles) { ctx.globalAlpha = Math.min(1, p.life * 2); ctx.fillStyle = p.col; ctx.fillRect(p.x, p.y, 3, 3); }
+  ctx.globalAlpha = 1;
+}
+function drawRelic(r) {
+  const bob = r.onSand ? Math.sin(sessionT * 13 + r.idx) * 1.6 : 0;
+  const px = r.x * S, py = r.y * S + bob, pw = r.w * S, ph = r.h * S;
+  ctx.fillStyle = r.col; ctx.fillRect(px, py, pw, ph);
+  ctx.fillStyle = "rgba(255,255,255,0.35)"; ctx.fillRect(px + 2, py + 2, pw - 4, 2);
+  ctx.fillStyle = "rgba(0,0,0,0.35)"; ctx.fillRect(px + 2, py + ph - 4, pw - 4, 2);
+  if (r.kind === "fossil") { ctx.fillStyle = "rgba(60,40,20,0.6)"; for (let j = 0; j < 4; j++) ctx.fillRect(px + 6 + j * 8, py + ph / 2 - 1, 5, 2); }
+  ctx.strokeStyle = r.cracks ? `rgba(255,70,60,${0.5 + 0.5 * Math.sin(sessionT * 10)})` : "#5a3a08";
+  ctx.lineWidth = 1.5; ctx.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
+  ctx.strokeStyle = "#2a0d08"; ctx.lineWidth = 2;
+  for (let c = 0; c < r.cracks; c++) {
+    ctx.beginPath();
+    ctx.moveTo(px + pw * (0.3 + 0.3 * c), py); ctx.lineTo(px + pw * (0.4 + 0.2 * c), py + ph * 0.5); ctx.lineTo(px + pw * (0.3 + 0.4 * c), py + ph);
+    ctx.stroke();
+  }
+  if (r.flash > 0) { ctx.fillStyle = `rgba(255,30,30,${r.flash * 0.7})`; ctx.fillRect(px, py, pw, ph); }
+}
+function drawHUD() {
+  ctx.textBaseline = "top"; ctx.textAlign = "left";
+  ctx.fillStyle = "rgba(0,0,0,0.55)"; ctx.fillRect(8, 8, 300, 50);
+  ctx.font = "bold 14px monospace"; ctx.fillStyle = "#ffe7a0";
+  ctx.fillText(`DIG ${digIndex + 1}/${GENS.length}  ${dig.name}`, 16, 13);
+  const frac = Math.max(0, digTimeLeft) / DIG_TIME;
+  ctx.fillStyle = "#333"; ctx.fillRect(16, 34, 200, 8);
+  ctx.fillStyle = frac < 0.2 ? "#ff4a3a" : "#e0a040"; ctx.fillRect(16, 34, 200 * frac, 8);
+  ctx.fillStyle = "#ffe7a0"; ctx.fillText(`CAVE-IN ${Math.ceil(Math.max(0, digTimeLeft))}s`, 224, 31);
+  ctx.fillStyle = "rgba(0,0,0,0.55)"; ctx.fillRect(CW - 218, 8, 210, 50);
+  ctx.textAlign = "right"; ctx.fillStyle = "#ffe7a0";
+  ctx.fillText(`SCORE ${runScore}`, CW - 16, 13);
+  ctx.fillText(`BEST ${Math.max(best, runScore)}`, CW - 16, 33);
+  ctx.textAlign = "left";
+  ctx.fillStyle = "rgba(0,0,0,0.55)"; ctx.fillRect(8, CH - 30, 470, 22);
+  ctx.fillStyle = "#cfc6b0"; ctx.font = "13px monospace";
+  ctx.fillText(`Delivered ${dig.delivered}/${dig.total}   LMB pick (cracks relics)   RMB brush (slow, safe)`, 16, CH - 25);
+  if (warned) { ctx.textAlign = "center"; ctx.fillStyle = "#ff6a5a"; ctx.font = "bold 20px monospace"; ctx.fillText("TREMOR INCOMING", CW / 2, 62); ctx.textAlign = "left"; }
+  if (dig.intro > 0) {
+    ctx.globalAlpha = Math.min(1, dig.intro);
+    ctx.textAlign = "center"; ctx.fillStyle = "#ffd86a"; ctx.font = "bold 40px monospace";
+    ctx.fillText(dig.name, CW / 2, 200);
+    ctx.fillStyle = "#e8e0c8"; ctx.font = "18px monospace"; ctx.fillText(dig.desc, CW / 2, 252);
+    ctx.globalAlpha = 1; ctx.textAlign = "left";
+  }
+  // Popups
+  ctx.textAlign = "center"; ctx.font = "bold 16px monospace";
+  for (const p of popups) { ctx.globalAlpha = Math.min(1, p.life); ctx.fillStyle = p.c; ctx.fillText(p.t, p.x, p.y); }
+  ctx.globalAlpha = 1; ctx.textAlign = "left";
+}
+function drawToolCursor() {
+  if (mouse.x < 0) return;
+  const brushOn = mouse.r;
+  const rad = brushOn ? 7 * S : 5 * S;
+  ctx.strokeStyle = brushOn ? "rgba(96,208,255,0.9)" : "rgba(255,176,64,0.9)";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(mouse.x, mouse.y, rad, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = ctx.strokeStyle; ctx.fillRect(mouse.x - 1, mouse.y - 1, 3, 3);
+}
+function drawCard() {
+  const L = lastResult;
+  ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(0, 0, CW, CH);
+  ctx.fillStyle = "#1e1812"; ctx.strokeStyle = "#a98a52"; ctx.lineWidth = 3;
+  ctx.fillRect(250, 140, 460, 260); ctx.strokeRect(250, 140, 460, 260);
+  ctx.textAlign = "center"; ctx.fillStyle = L.collapsed ? "#ff6a5a" : "#ffd86a"; ctx.font = "bold 32px monospace";
+  ctx.fillText(L.collapsed ? "CAVE-IN!" : (L.complete ? "DIG COMPLETE" : "DIG OVER"), CW / 2, 170);
+  ctx.fillStyle = "#e8e0c8"; ctx.font = "18px monospace";
+  ctx.fillText(`${L.name}: ${L.delivered}/${L.total} relics delivered`, CW / 2, 225);
+  if (L.bonus) { ctx.fillStyle = "#ffd86a"; ctx.fillText("ALL RELICS BONUS +500", CW / 2, 255); }
+  ctx.fillStyle = "#e8e0c8"; ctx.fillText(`Run value: ${runScore}`, CW / 2, 285);
+  ctx.fillStyle = "#9fa08a"; ctx.font = "15px monospace";
+  ctx.fillText(digIndex + 1 < GENS.length ? "Click or press Space for the next dig" : "Click or press Space for the museum", CW / 2, 340);
+  ctx.textAlign = "left";
+}
+function drawTitle() {
+  const cols = ["#3a2a1c", "#5b4028", "#2c2a2e", "#6b4e32", "#3d3632", "#7a5a3a", "#2a2320", "#4a3624"];
+  for (let b = 0; b < cols.length; b++) { ctx.fillStyle = cols[b]; ctx.fillRect(0, b * CH / cols.length, CW, CH / cols.length + 1); }
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillStyle = "rgba(0,0,0,0.45)"; ctx.fillRect(140, 150, 680, 240);
+  ctx.fillStyle = "#ffd86a"; ctx.font = "bold 110px monospace"; ctx.fillText("STRATA", CW / 2, 235);
+  ctx.fillStyle = "#e8d8b0"; ctx.font = "20px monospace"; ctx.fillText("a falling-sand excavation", CW / 2, 310);
+  ctx.globalAlpha = 0.6 + 0.4 * Math.sin(stateT * 3);
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 20px monospace"; ctx.fillText("Click or press any key to start", CW / 2, 350);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = "#cfc6b0"; ctx.font = "15px monospace"; ctx.fillText(`BEST ${best}`, CW / 2, 430);
+  ctx.textAlign = "left"; ctx.textBaseline = "top";
+}
+function drawMuseum() {
+  ctx.fillStyle = "#241d18"; ctx.fillRect(0, 0, CW, CH);
+  for (let y = 0; y < CH; y += 30) for (let x = ((y / 30) & 1) * 40 - 80; x < CW; x += 80) { ctx.fillStyle = "#2f261f"; ctx.fillRect(x + 1, y + 1, 78, 28); }
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  ctx.fillStyle = "#ffd86a"; ctx.font = "bold 36px monospace"; ctx.fillText("THE MUSEUM OF STRATA", CW / 2, 18);
+  const shown = museum.slice(0, 15);
+  shown.forEach((m, k) => {
+    const cx = 40 + (k % 5) * 182, cy = 70 + ((k / 5) | 0) * 118;
+    ctx.fillStyle = "#3b3128"; ctx.fillRect(cx, cy, 170, 108);
+    ctx.strokeStyle = "#a98a52"; ctx.lineWidth = 2; ctx.strokeRect(cx, cy, 170, 108);
+    const gw = m.w * 6, gh = m.h * 6, gx = cx + 85 - gw / 2, gy = cy + 12 + (40 - gh) / 2;
+    ctx.fillStyle = m.col; ctx.fillRect(gx, gy, gw, gh);
+    ctx.strokeStyle = "#2a0d08"; ctx.lineWidth = 2;
+    for (let c = 0; c < m.cracks; c++) {
+      ctx.beginPath(); ctx.moveTo(gx + gw * (0.3 + 0.3 * c), gy); ctx.lineTo(gx + gw * (0.4 + 0.2 * c), gy + gh * 0.5); ctx.lineTo(gx + gw * (0.3 + 0.4 * c), gy + gh); ctx.stroke();
+    }
+    ctx.fillStyle = "#f0e6c8"; ctx.font = "bold 12px monospace"; ctx.fillText(m.name, cx + 85, cy + 62);
+    ctx.fillStyle = "#ffd86a"; ctx.fillText(`${m.value}`, cx + 85, cy + 80);
+    if (m.cracks) { ctx.fillStyle = "#ff7a6a"; ctx.fillText(`CRACKED x${m.cracks}`, cx + 85, cy + 94); }
+  });
+  if (museum.length > 15) { ctx.fillStyle = "#cfc6b0"; ctx.font = "14px monospace"; ctx.fillText(`+${museum.length - 15} more`, CW / 2, 440); }
+  const total = museum.reduce((s, m) => s + m.value, 0);
+  ctx.fillStyle = "rgba(0,0,0,0.55)"; ctx.fillRect(120, 462, 720, 66);
+  ctx.fillStyle = "#ffd86a"; ctx.font = "bold 22px monospace"; ctx.fillText(`TOTAL VALUE ${total}`, CW / 2, 468);
+  ctx.fillStyle = "#e8e0c8"; ctx.font = "15px monospace";
+  ctx.fillText(`Delivered ${runStats.delivered}   Shattered ${runStats.shattered}   Cracked ${runStats.cracked}   Digs ${runStats.digsDone}/${GENS.length}   Best ${best}`, CW / 2, 498);
+  ctx.fillStyle = "#9fa08a"; ctx.fillText("Press R to replay", CW / 2, 516);
+  ctx.textAlign = "left";
+}
+function render() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, CW, CH);
+  if (state === "title") { drawTitle(); return; }
+  if (state === "end") { drawMuseum(); return; }
+  const sx = shake > 0 ? (Math.random() * 2 - 1) * shake : 0, sy = shake > 0 ? (Math.random() * 2 - 1) * shake : 0;
+  ctx.save(); ctx.translate(sx, sy); drawWorld(); ctx.restore();
+  if (flashA > 0) { ctx.fillStyle = `rgba(255,40,30,${flashA})`; ctx.fillRect(0, 0, CW, CH); }
+  if (state === "play") { drawToolCursor(); drawHUD(); }
+  else if (state === "card") drawCard();
+}
+
+// ===== Input =====
+cv.addEventListener("mousemove", (e) => {
+  const rc = cv.getBoundingClientRect();
+  mouse.x = (e.clientX - rc.left) * CW / rc.width; mouse.y = (e.clientY - rc.top) * CH / rc.height;
+});
+cv.addEventListener("mouseleave", () => { mouse.x = -999; mouse.y = -999; mouse.l = false; mouse.r = false; });
+cv.addEventListener("mousedown", (e) => {
+  audioInit();
+  if (state === "title") { startRun(); return; }
+  if (state === "card") { if (stateT > 0.4) nextDig(); return; }
+  if (state === "end") { if (stateT > 0.6) startRun(); return; }
+  if (e.button === 0) mouse.l = true;
+  if (e.button === 2) mouse.r = true;
+});
+window.addEventListener("mouseup", (e) => { if (e.button === 0) mouse.l = false; if (e.button === 2) mouse.r = false; });
+cv.addEventListener("contextmenu", (e) => e.preventDefault());
+window.addEventListener("keydown", (e) => {
+  audioInit();
+  if (e.code === "Space") e.preventDefault();
+  if (state === "title") startRun();
+  else if (state === "card") { if (stateT > 0.4) nextDig(); }
+  else if (state === "end") { if ((e.key === "r" || e.key === "R") && stateT > 0.6) startRun(); }
+});
+
+// ===== Main loop (rAF scheduled first; dt clamped; every frame guarded) =====
+function frame(ts) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, Math.max(0, (ts - lastT) / 1000) || 0);
+  lastT = ts;
+  try { update(dt); render(); } catch (e) { console.error(e); }
+}
+loadDig(0);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

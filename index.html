@@ -49,7 +49,8 @@ const ROUNDS={
 2:'Round 2: random seeds + random mechanics',
 3:'Round 3: intuitive, real-time only',
 4:'Round 4: deeper concepts, combat, first-person',
-5:'Round 5: original mechanics as mini-campaigns (beginning → finale → ending)'};
+5:'Round 5: original mechanics as mini-campaigns (beginning → finale → ending)',
+6:'Round 6: deeper planning — detailed briefs with fun hypotheses, tuning numbers and feel checklists'};
 // [folder, title, round, description, tags, extra links]
 const G=[
 ['01-route-548','Route 548',1,'Turn-based road tiles on Jupiter’s shifting wind bands.',[],[['Opus build','index-opus.html']]],
@@ -82,6 +83,16 @@ const G=[
 ['29-pukara','Pukara',5,'Defeated enemies become stone blocks for your fortress.',['3d'],[]],
 ['30-frequency','Frequency',5,'A radio dial sets what is solid; tune walls and enemies in and out.',[],[]],
 ['31-evergreen','Evergreen',5,'Throw seeds that grow into platforms, then age and crumble.',['3d'],[]],
+['32-verbum','Verbum',6,'Every letter key is a different physical projectile; real words turn gold.',[],[]],
+['33-fakir','Fakir',6,'One button morphs a heavy ball into a spike-safe gliding mat.',[],[]],
+['34-stitch','Stitch',6,'A needle trailing thread: cross your own thread to loop and cinch enemies.',[],[]],
+['35-route-93','Route 93',6,'Night drive; the pursuer exists only in your rear-view mirror.',['3d','fp'],[]],
+['36-meter','Meter',6,'Rhythm combat: tap each enemy\u2019s displayed pattern; your taps become the melody.',[],[]],
+['37-keeper','Keeper',6,'First-person goalkeeper reading strikers\u2019 body tells, slow-mo saves.',['3d','fp'],[]],
+['38-luna-23','Luna 23',6,'Low-gravity tether swinging on the Moon; right the tipped probe.',['3d'],[]],
+['39-zid','Zid',6,'One earth wall: raise it to launch enemies, shove it to push them into the void.',['3d','fp'],[]],
+['40-tripwire','Tripwire',6,'Two drones (WASD + mouse) joined by a beam whose power depends on distance.',[],[]],
+['41-strata','Strata',6,'Falling-sand excavation: guide relics down with collapses, not your hands.',[],[]],
 ];
 const TAGN={'3d':['3D','t3d'],fp:['First-person','tfp'],fav:['Playtest pick','tfav'],v2:['Updated','tv2']};
 const FILTERS=[['all','All'],['2d','2D'],['3d','3D'],['fp','First-person'],['fav','Playtest picks']];
@@ -93,7 +104,7 @@ const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&qu
 function ok(g){const t=g[4];if(filter==='2d'&&t.includes('3d'))return false;if(!['all','2d'].includes(filter)&&!t.includes(filter))return false;return !q||(g[1]+' '+g[3]).toLowerCase().includes(q)}
 function render(){
   let h='';
-  for(const r of [5,4,3,2,1]){
+  for(const r of [6,5,4,3,2,1]){
     const gs=G.filter(g=>g[2]===r&&ok(g));if(!gs.length)continue;
     h+=`<h2>${esc(ROUNDS[r].split(':')[0])}</h2><p class="rnote">${esc(ROUNDS[r].split(': ')[1])}</p><div class="grid">`;
     for(const g of gs){

@@ -1,0 +1,742 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FAKIR</title>
+<style>
+html,body{margin:0;height:100%;background:#050308;overflow:hidden}
+canvas{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:#0d0911}
+</style>
+</head>
+<body>
+<canvas id="c" width="960" height="540"></canvas>
+<script>
+"use strict";
+// ---- Constants ------------------------------------------------------------
+const cv = document.getElementById("c");
+const ctx = cv.getContext("2d");
+const VW = 960, VH = 540, TS = 24, GRAV = 1800;
+const BALL_R = 15, FLAT_W = 84, FLAT_H = 14, MORPH_T = 0.08;
+const SOLID = "#SHCVFf"; // tiles that block both forms
+
+// ---- Rooms ----------------------------------------------------------------
+// Legend: # solid, . empty, P spawn, G meditation mat (goal)
+// S spikes: solid; kill BALL, FLAT lies on them safely
+// H fire coals: solid; BALL survives only above 300 px/s
+// C cracked floor: solid; BALL smashes it at >600 px/s down or >450 px/s sideways
+// V vent: solid grate; lifts FLAT through the 8 tiles above it
+// F / f fan housing: blows FLAT right / left across 6 tiles
+// K crusher: a run of K cells becomes one block that slams every 2s
+// Each row is one 24px tile. Outside the map counts as solid on the sides and top.
+const D = n => ".".repeat(n), WALL = n => "#".repeat(n), SP = n => "S".repeat(n);
+const HC = n => "H".repeat(n), CR = n => "C".repeat(n), KR = n => "K".repeat(n);
+
+const ROOMS = [
+  // 1. Crack and Nail. Walk off the ledge edge (col 9) and drop onto the cracked plate
+  // (a ~170px fall smashes it). Land in the hall, hold SPACE before the spike field (col 30)
+  // to go FLAT, glide across the nails, release on the mat (col 46) to become BALL again.
+  { name: "Crack and Nail", map: [
+    D(48), D(48), D(48), D(48), D(48), D(48),
+    ".P" + D(46),
+    WALL(9) + D(39),
+    D(48), D(48), D(48), D(48), D(48), D(48),
+    WALL(9) + CR(2) + WALL(19) + D(18),
+    WALL(9) + D(39),
+    WALL(9) + D(39),
+    WALL(9) + D(36) + "G..",
+    WALL(30) + SP(14) + WALL(4),
+    WALL(48)
+  ]},
+  // 2. Breath. Roll to the pit edge and morph FLAT. The spikes are safe for FLAT, and the
+  // vent at col 14 lifts it up to the high block's top (row 12). Glide right, land on the mat.
+  { name: "Breath", map: [
+    D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48),
+    D(45) + "G..",
+    D(23) + WALL(25),
+    D(23) + WALL(25), D(23) + WALL(25), D(23) + WALL(25), D(23) + WALL(25), D(23) + WALL(25),
+    ".P" + D(21) + WALL(25),
+    WALL(9) + SP(4) + "V" + SP(5) + WALL(29)
+  ]},
+  // 3. The Slit and the Hole. Spawn on the upper floor and roll into the 48px hole at col 30
+  // (only BALL fits). Below, roll to col 39, morph FLAT and slide under the ceiling slit
+  // (cols 40-44, 24px high) to the mat at col 46. FLAT cannot enter the hole.
+  { name: "The Slit and the Hole", map: [
+    D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48),
+    D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48),
+    ".P" + D(29) + WALL(17),
+    WALL(29) + ".." + D(8) + WALL(5) + D(4),
+    WALL(29) + ".." + D(14) + "G..",
+    WALL(48)
+  ]},
+  // 4. Coals. Coals burn BALL below 300 px/s, so hold the roll through each patch. Hop the
+  // 3-tile pit at cols 40-42, then hop the 3-tile step onto the mat at col 47.
+  { name: "Coals", map: [
+    D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48),
+    D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48),
+    ".P" + D(41) + "###" + "G.",
+    WALL(9) + HC(5) + WALL(5) + HC(7) + WALL(5) + HC(5) + WALL(3) + D(3) + WALL(6)
+  ]},
+  // 5. Crushers and fans. Crushers slam every 2s after a 0.5s shake. Time the gap under
+  // them while they are up. The fan at col 4 pushes FLAT across the spikes (cols 19-30),
+  // and the fan at col 38 pushes it back, so glide over the spikes and mind the reverse gust.
+  { name: "Crushers and Fans", map: [
+    D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48), D(48),
+    D(33) + KR(4) + D(4) + KR(4) + D(3),
+    D(48), D(48), D(48),
+    D(3) + "F" + D(33) + "f" + D(10),
+    D(48),
+    ".P" + D(44) + "G.",
+    WALL(19) + SP(12) + WALL(17)
+  ]},
+  // 6. Finale "The Collapsing Temple". Lava rises from below and the camera climbs with it.
+  // Climb the 1-tile steps with hops. Smash the cracked step at col 21 (a fall from above
+  // breaks it), morph FLAT over the spike step at col 33, ride the vent at col 14 up
+  // the column if needed, and do the coal step at col 41 at speed. Mat at col 46.
+  { name: "The Collapsing Temple", map: [
+    D(48), D(48), D(48), D(48),
+    D(12) + KR(4) + D(32),
+    D(48),
+    D(45) + "G..",
+    D(44) + WALL(4),
+    D(40) + HC(4) + WALL(4),
+    D(36) + WALL(12),
+    D(32) + SP(4) + WALL(12),
+    D(28) + WALL(20),
+    D(24) + WALL(24),
+    D(20) + CR(4) + WALL(24),
+    D(16) + WALL(32),
+    D(12) + "#V##" + WALL(32),
+    D(8) + WALL(40),
+    ".P" + ".." + WALL(44),
+    WALL(48),
+    WALL(48)
+  ]}
+];
+
+// ---- State ----------------------------------------------------------------
+const st = { scene: "title", room: 0, time: 0, deaths: 0, timer: 0, hitstop: 0, shake: 0,
+  cam: { x: 0, y: 0 }, lvl: null, p: null, parts: [], pops: [], combo: 0, comboT: 0,
+  audio: null, best: 0, reason: "" };
+const inp = { l: false, r: false, space: false, hopQ: false };
+let mouseHeld = false;
+try { st.best = parseFloat(localStorage.getItem("fakir_best")) || 0; } catch (e) { st.best = 0; }
+
+function loadRoom(i) {
+  const rows = ROOMS[i].map;
+  const w = Math.max(...rows.map(r => r.length));
+  const grid = rows.map(r => r.padEnd(w, ".").split(""));
+  const lvl = { name: ROOMS[i].name, w, h: rows.length, grid, spawn: { x: 48, y: 300 },
+    crushers: [], vents: [], fans: [], lava: i === ROOMS.length - 1, lavaT: 0, lavaY: 0 };
+  lvl.lavaY = lvl.h * TS + 30;
+  for (let y = 0; y < lvl.h; y++) for (let x = 0; x < w; x++) {
+    const c = grid[y][x];
+    if (c === "P") { lvl.spawn = { x: x * TS + TS / 2, y: y * TS + TS / 2 }; grid[y][x] = "."; }
+    else if (c === "V") lvl.vents.push({ x0: x * TS, x1: x * TS + TS, y0: (y - 8) * TS, y1: y * TS });
+    else if (c === "F") lvl.fans.push({ x0: (x + 1) * TS, x1: (x + 7) * TS, y0: (y - 1) * TS, y1: (y + 2) * TS, dir: 1 });
+    else if (c === "f") lvl.fans.push({ x0: (x - 6) * TS, x1: x * TS, y0: (y - 1) * TS, y1: (y + 2) * TS, dir: -1 });
+  }
+  for (let y = 0; y < lvl.h; y++) {
+    let x = 0;
+    while (x < w) {
+      if (grid[y][x] !== "K") { x++; continue; }
+      let x1 = x;
+      while (x1 + 1 < w && grid[y][x1 + 1] === "K") x1++;
+      let drop = lvl.h - 1;
+      for (let ty = y + 1; ty < lvl.h; ty++) {
+        let hit = false;
+        for (let tx = x; tx <= x1; tx++) if (SOLID.indexOf(grid[ty][tx]) >= 0) hit = true;
+        if (hit) { drop = ty; break; }
+      }
+      lvl.crushers.push({ x0: x * TS, x1: (x1 + 1) * TS, home: y * TS, y: y * TS,
+        dropTo: drop * TS - TS, t: 0, hitFlat: false });
+      for (let tx = x; tx <= x1; tx++) grid[y][tx] = ".";
+      x = x1 + 1;
+    }
+  }
+  return lvl;
+}
+
+function newPlayer(lvl) {
+  return { x: lvl.spawn.x, y: lvl.spawn.y, vx: 0, vy: 0, form: "ball", face: 1,
+    onG: false, wasG: false, mt: 0, sq: 0, dead: false, dtimer: 0, thunkArmed: true };
+}
+
+function resetRoom() {
+  st.lvl = loadRoom(st.room);
+  st.p = newPlayer(st.lvl);
+  st.cam.x = st.p.x - VW / 2;
+  st.cam.y = st.p.y - VH * 0.55;
+  st.pops.length = 0;
+}
+
+function startGame() {
+  ac();
+  st.scene = "play"; st.room = 0; st.time = 0; st.deaths = 0;
+  resetRoom();
+}
+
+// ---- Input ----------------------------------------------------------------
+const KEYS = { a: "l", arrowleft: "l", d: "r", arrowright: "r", w: "up", arrowup: "up", " ": "space" };
+window.addEventListener("keydown", e => {
+  const k = (e.key || "").toLowerCase();
+  if (k === " " || k.indexOf("arrow") === 0) e.preventDefault();
+  if (st.scene === "title") { if (!e.repeat) startGame(); return; }
+  if (st.scene === "ending") { if (k === "r" && !e.repeat) startGame(); return; }
+  const m = KEYS[k];
+  if (m === "l" || m === "r") inp[m] = true;
+  else if (m === "up") { if (!e.repeat) inp.hopQ = true; }
+  else if (m === "space") inp.space = true;
+});
+window.addEventListener("keyup", e => {
+  const m = KEYS[(e.key || "").toLowerCase()];
+  if (m === "l" || m === "r") inp[m] = false;
+  else if (m === "space") { inp.space = false; if (st.p) st.p.thunkArmed = true; }
+});
+window.addEventListener("pointerdown", e => {
+  if (e.button !== 0) return;
+  if (st.scene === "title") { startGame(); return; }
+  mouseHeld = true;
+  if (st.p) st.p.thunkArmed = true;
+});
+window.addEventListener("pointerup", () => { mouseHeld = false; if (st.p) st.p.thunkArmed = true; });
+
+function fit() {
+  const s = Math.min(innerWidth / VW, innerHeight / VH);
+  cv.style.width = VW * s + "px";
+  cv.style.height = VH * s + "px";
+}
+window.addEventListener("resize", fit);
+fit();
+
+// ---- Collision and morphing -----------------------------------------------
+function cellAt(lvl, tx, ty) {
+  if (tx < 0 || tx >= lvl.w || ty < 0 || ty >= lvl.h) return "#";
+  return lvl.grid[ty][tx];
+}
+function solidAt(lvl, tx, ty) {
+  if (tx < 0 || tx >= lvl.w || ty < 0) return true;
+  if (ty >= lvl.h) return false;
+  return SOLID.indexOf(lvl.grid[ty][tx]) >= 0;
+}
+function fitsFlat(lvl, x, y) {
+  for (let ty = Math.floor((y - 7) / TS); ty <= Math.floor((y + 7) / TS); ty++)
+    for (let tx = Math.floor((x - 42) / TS); tx <= Math.floor((x + 42) / TS); tx++) {
+      if (!solidAt(lvl, tx, ty)) continue;
+      if (x + 42 > tx * TS && x - 42 < tx * TS + TS && y + 7 > ty * TS && y - 7 < ty * TS + TS) return false;
+    }
+  return true;
+}
+function fitsBall(lvl, x, y) {
+  for (let ty = Math.floor((y - BALL_R) / TS); ty <= Math.floor((y + BALL_R) / TS); ty++)
+    for (let tx = Math.floor((x - BALL_R) / TS); tx <= Math.floor((x + BALL_R) / TS); tx++) {
+      if (!solidAt(lvl, tx, ty)) continue;
+      const cx = Math.min(Math.max(x, tx * TS), tx * TS + TS), cy = Math.min(Math.max(y, ty * TS), ty * TS + TS);
+      if (Math.hypot(x - cx, y - cy) < BALL_R - 0.5) return false;
+    }
+  return true;
+}
+function tryMorph(to) {
+  const p = st.p, lvl = st.lvl;
+  if (to === "flat") {
+    const fy = p.y + BALL_R - FLAT_H / 2; // mat bottom stays on the ball's bottom
+    if (!fitsFlat(lvl, p.x, fy)) {
+      if (p.thunkArmed) { p.thunkArmed = false; thunk(); shake(6); }
+      return;
+    }
+    p.y = fy; p.form = "flat"; p.mt = MORPH_T; p.sq = 1; pff();
+  } else {
+    let by = p.y + FLAT_H / 2 - BALL_R, ok = false;
+    for (let up = 0; up <= 16; up += 2) {
+      if (fitsBall(lvl, p.x, by - up)) { by -= up; ok = true; break; }
+    }
+    if (!ok) return;
+    p.y = by;
+    if (!p.wasG) p.vy += 250; // mid-air slam
+    p.form = "ball"; p.mt = MORPH_T; p.sq = 1; thock();
+  }
+}
+function collide(p, axis) {
+  const lvl = st.lvl;
+  if (p.form === "flat") {
+    for (let ty = Math.floor((p.y - 7) / TS); ty <= Math.floor((p.y + 7) / TS); ty++)
+      for (let tx = Math.floor((p.x - 42) / TS); tx <= Math.floor((p.x + 42) / TS); tx++) {
+        if (!solidAt(lvl, tx, ty)) continue;
+        const tl = tx * TS, tt = ty * TS;
+        if (p.x + 42 <= tl || p.x - 42 >= tl + TS || p.y + 7 <= tt || p.y - 7 >= tt + TS) continue;
+        if (axis === "x") {
+          p.x = (p.vx > 0 || (p.vx === 0 && p.x < tl + TS / 2)) ? tl - 42 : tl + TS + 42;
+          p.vx = 0;
+        } else {
+          if (p.vy > 0 || (p.vy === 0 && p.y < tt + TS / 2)) { p.y = tt - 7; p.onG = true; }
+          else p.y = tt + TS + 7;
+          p.vy = 0;
+        }
+      }
+    return;
+  }
+  const r = BALL_R;
+  for (let ty = Math.floor((p.y - r) / TS); ty <= Math.floor((p.y + r) / TS); ty++)
+    for (let tx = Math.floor((p.x - r) / TS); tx <= Math.floor((p.x + r) / TS); tx++) {
+      if (!solidAt(lvl, tx, ty)) continue;
+      const tl = tx * TS, tt = ty * TS;
+      const cx = Math.min(Math.max(p.x, tl), tl + TS), cy = Math.min(Math.max(p.y, tt), tt + TS);
+      const dx = p.x - cx, dy = p.y - cy;
+      let dist = Math.hypot(dx, dy);
+      if (dist >= r) continue;
+      let nx, ny;
+      if (dist < 1e-6) {
+        nx = axis === "x" ? (p.vx > 0 ? -1 : 1) : 0;
+        ny = axis === "x" ? 0 : (p.vy > 0 ? -1 : 1);
+        dist = 0;
+      } else { nx = dx / dist; ny = dy / dist; }
+      const vn = p.vx * nx + p.vy * ny, impact = vn < 0 ? -vn : 0;
+      if (cellAt(lvl, tx, ty) === "C" &&
+          ((Math.abs(ny) > 0.7 && impact > 600) || (Math.abs(nx) > 0.7 && impact > 450))) {
+        breakTile(tx, ty, impact);
+        continue;
+      }
+      if (impact > 0) {
+        p.vx -= vn * nx; p.vy -= vn * ny;
+        if (ny < -0.6 && impact > 260) thud(impact);
+      }
+      if (ny < -0.6) p.onG = true;
+      const push = r - dist;
+      p.x += nx * push; p.y += ny * push;
+    }
+}
+function touches(p, tx, ty) {
+  const tl = tx * TS, tt = ty * TS;
+  if (p.form === "flat") return p.x + 42 > tl && p.x - 42 < tl + TS && p.y + 7 > tt && p.y - 7 < tt + TS;
+  const cx = Math.min(Math.max(p.x, tl), tl + TS), cy = Math.min(Math.max(p.y, tt), tt + TS);
+  return Math.hypot(p.x - cx, p.y - cy) <= BALL_R + 0.5;
+}
+function inside(p, z) { return p.x >= z.x0 && p.x <= z.x1 && p.y >= z.y0 && p.y <= z.y1; }
+function ballRectHit(p, x0, y0, x1, y1) {
+  const cx = Math.min(Math.max(p.x, x0), x1), cy = Math.min(Math.max(p.y, y0), y1);
+  return Math.hypot(p.x - cx, p.y - cy) < BALL_R;
+}
+function breakTile(tx, ty, impact) {
+  st.lvl.grid[ty][tx] = ".";
+  burst(tx * TS + TS / 2, ty * TS + TS / 2, 16, "#8a7858", 260);
+  st.hitstop = Math.max(st.hitstop, 0.06);
+  shake(4 + impact / 120);
+  smash(impact);
+  st.combo = st.comboT > 0 ? st.combo + 1 : 1;
+  st.comboT = 1.6;
+  pop(tx * TS + TS / 2, ty * TS, st.combo > 1 ? "SMASH x" + st.combo : "SMASH", "#ffd27a");
+}
+
+// ---- Hazards, goal, death ---------------------------------------------------
+function checkHazards() {
+  const p = st.p, lvl = st.lvl;
+  if (p.dead || st.scene !== "play") return;
+  const rr = p.form === "ball" ? BALL_R : 7, rx = p.form === "ball" ? BALL_R : 42;
+  for (let ty = Math.floor((p.y - rr) / TS); ty <= Math.floor((p.y + rr) / TS); ty++)
+    for (let tx = Math.floor((p.x - rx) / TS); tx <= Math.floor((p.x + rx) / TS); tx++) {
+      if (!touches(p, tx, ty)) continue;
+      const c = cellAt(lvl, tx, ty);
+      if (c === "S" && p.form === "ball") return die("SPIKES");
+      if (c === "H" && (p.form === "flat" || Math.hypot(p.vx, p.vy) <= 300)) return die("COALS");
+      if (c === "G") return win();
+    }
+  for (const c of lvl.crushers)
+    if (p.form === "ball" && ballRectHit(p, c.x0, c.y, c.x1, c.y + TS)) return die("CRUSHED");
+  if (lvl.lava && p.y + rr > lvl.lavaY) return die("LAVA");
+  if (p.y > lvl.h * TS + 200) return die("FELL");
+}
+function die(why) {
+  const p = st.p;
+  if (p.dead) return;
+  p.dead = true; p.dtimer = 0.4; st.deaths++; st.reason = why;
+  burst(p.x, p.y, 26, p.form === "ball" ? "#ffcf6a" : "#e0b050", 420);
+  pop(p.x, p.y - 30, why, "#ff6b6b");
+  st.hitstop = Math.max(st.hitstop, 0.05);
+  shake(10);
+  death();
+}
+function win() {
+  st.scene = "clear"; st.timer = 1.0;
+  burst(st.p.x, st.p.y, 30, "#8fe0a0", 300);
+  goalSfx();
+}
+function nextRoom() {
+  st.room++;
+  if (st.room >= ROOMS.length) {
+    st.scene = "ending";
+    if (!st.best || st.time < st.best) {
+      st.best = st.time;
+      try { localStorage.setItem("fakir_best", String(st.best)); } catch (e) {}
+    }
+    return;
+  }
+  st.scene = "play";
+  resetRoom();
+}
+
+// ---- Crushers, lava, camera -------------------------------------------------
+function updateCrushers(dt) {
+  const p = st.p;
+  for (const c of st.lvl.crushers) {
+    c.t += dt;
+    if (c.t >= 2) { c.t -= 2; c.hitFlat = false; }
+    const t = c.t;
+    let y;
+    if (t < 0.5) y = c.home;                                  // telegraph: shakes
+    else if (t < 0.8) { const k = (t - 0.5) / 0.3; y = c.home + (c.dropTo - c.home) * k * k; }
+    else if (t < 1.0) y = c.dropTo;
+    else { const k = (t - 1.0) / 1.0; y = c.dropTo + (c.home - c.dropTo) * k; }
+    // A FLAT body underneath stops the slam: it gets pancaked and survives.
+    if (!p.dead && p.form === "flat" && p.x + 42 > c.x0 && p.x - 42 < c.x1) {
+      const flatTop = p.y - 7;
+      if (y + TS > flatTop && y < flatTop) {
+        y = flatTop - TS;
+        if (!c.hitFlat) { c.hitFlat = true; pancake(); shake(5); p.sq = 1; pop(p.x, p.y - 20, "SQUISH", "#e7b55a"); }
+      }
+    }
+    c.y = y;
+  }
+}
+function updateCamera(dt) {
+  const lvl = st.lvl, p = st.p, cam = st.cam;
+  const ww = lvl.w * TS, wh = lvl.h * TS;
+  let tx = p.x + p.face * 90 - VW / 2;
+  tx = ww <= VW ? (ww - VW) / 2 : Math.min(Math.max(tx, 0), ww - VW);
+  let ty = p.y - VH * 0.55;
+  ty = wh <= VH ? (wh - VH) / 2 : Math.min(Math.max(ty, 0), wh - VH);
+  if (lvl.lava) ty = Math.min(ty, lvl.lavaY + 140 - VH); // finale: camera only climbs with the lava
+  cam.x += (tx - cam.x) * Math.min(1, dt * 5);
+  cam.y += (ty - cam.y) * Math.min(1, dt * 4);
+}
+
+// ---- Player step -----------------------------------------------------------
+function stepPlayer(dt) {
+  const p = st.p, lvl = st.lvl;
+  p.wasG = p.onG; p.onG = false;
+  const dir = (inp.l ? -1 : 0) + (inp.r ? 1 : 0);
+  if (dir) p.face = dir;
+  const wantFlat = inp.space || mouseHeld;
+  if (wantFlat && p.form === "ball") tryMorph("flat");
+  else if (!wantFlat && p.form === "flat") tryMorph("ball");
+  if (p.form === "ball") {
+    if (dir) p.vx += dir * 1500 * dt;
+    else if (p.wasG) p.vx *= Math.exp(-1.6 * dt);          // low friction: rolling coasts
+    if (Math.abs(p.vx) > 540) p.vx = Math.sign(p.vx) * 540;
+    if (inp.hopQ && p.wasG) { p.vy = -380; hop(); }
+    p.vy += GRAV * dt;
+  } else {
+    if (dir) p.vx += dir * (p.wasG ? 700 : 900) * dt;
+    else if (p.wasG) p.vx *= Math.exp(-9 * dt);
+    if (Math.abs(p.vx) > 240) p.vx = Math.sign(p.vx) * 240;
+    p.vy = Math.min(150, p.vy + GRAV * 0.22 * dt);          // glide: gravity x0.22, terminal 150
+    for (const v of lvl.vents) if (inside(p, v)) p.vy = Math.max(-260, p.vy - 1900 * dt);
+    for (const f of lvl.fans) if (inside(p, f)) p.vx = Math.max(-300, Math.min(300, p.vx + f.dir * 1000 * dt));
+  }
+  inp.hopQ = false;
+  const sdt = dt / 4;
+  for (let k = 0; k < 4; k++) {
+    p.x += p.vx * sdt; collide(p, "x");
+    p.y += p.vy * sdt; collide(p, "y");
+  }
+  checkHazards();
+}
+
+// ---- Particles, popups, shake ------------------------------------------------
+function burst(x, y, n, col, spd) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = spd * (0.3 + Math.random() * 0.7);
+    st.parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 120,
+      life: 0.35 + Math.random() * 0.4, max: 0.75, col, sz: 1.5 + Math.random() * 2.5 });
+  }
+}
+function pop(x, y, text, col) { st.pops.push({ x, y, text, col, life: 0.9 }); }
+function shake(a) { st.shake = Math.max(st.shake, a); }
+function updateParticles(dt) {
+  for (const q of st.parts) { q.vy += 900 * dt; q.x += q.vx * dt; q.y += q.vy * dt; q.life -= dt; }
+  st.parts = st.parts.filter(q => q.life > 0);
+  for (const t of st.pops) { t.y -= 30 * dt; t.life -= dt; }
+  st.pops = st.pops.filter(t => t.life > 0);
+}
+
+// ---- Update ------------------------------------------------------------------
+function update(dt) {
+  if (st.scene === "title") return;
+  updateParticles(dt);
+  if (st.hitstop > 0) { st.hitstop -= dt; return; }
+  st.shake *= Math.exp(-10 * dt);
+  st.comboT -= dt;
+  if (st.comboT <= 0) st.combo = 0;
+  const p = st.p, lvl = st.lvl;
+  if (st.scene === "play") {
+    st.time += dt;
+    if (lvl.lava) { lvl.lavaT += dt; lvl.lavaY = lvl.h * TS + 30 - Math.max(0, lvl.lavaT - 2) * 22; }
+    updateCrushers(dt);
+    if (p.dead) { p.dtimer -= dt; if (p.dtimer <= 0) resetRoom(); }
+    else stepPlayer(dt);
+  } else if (st.scene === "clear") {
+    st.timer -= dt;
+    if (st.timer <= 0) nextRoom();
+  }
+  if (st.p) { st.p.sq = Math.max(0, st.p.sq - dt * 6); st.p.mt = Math.max(0, st.p.mt - dt); }
+  if (st.lvl) updateCamera(dt);
+}
+
+// ---- Sound (WebAudio, synthesized) -----------------------------------------
+function ac() {
+  if (!st.audio) {
+    try { st.audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { st.audio = null; }
+  }
+  return st.audio;
+}
+function tone(f0, f1, dur, type, vol, delay) {
+  const a = ac(); if (!a) return;
+  const t = a.currentTime + (delay || 0), o = a.createOscillator(), g = a.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(f0, t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(a.destination);
+  o.start(t); o.stop(t + dur + 0.05);
+}
+function noise(dur, vol, type, f0, f1) {
+  const a = ac(); if (!a) return;
+  const t = a.currentTime, n = Math.floor(a.sampleRate * dur);
+  const buf = a.createBuffer(1, n, a.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1;
+  const src = a.createBufferSource(), flt = a.createBiquadFilter(), g = a.createGain();
+  src.buffer = buf;
+  flt.type = type;
+  flt.frequency.setValueAtTime(f0, t);
+  if (f1) flt.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  src.connect(flt); flt.connect(g); g.connect(a.destination);
+  src.start(t); src.stop(t + dur);
+}
+const pff = () => { noise(0.14, 0.35, "bandpass", 2400, 500); tone(300, 120, 0.12, "sine", 0.15); };
+const thock = () => { tone(260, 70, 0.11, "sine", 0.5); noise(0.03, 0.2, "highpass", 1200); };
+const smash = i => { const v = Math.min(0.5, 0.2 + i / 1500); tone(140, 40, 0.35, "triangle", v); noise(0.35, v, "lowpass", 1800, 200); };
+const thunk = () => { tone(110, 45, 0.2, "sine", 0.4); noise(0.06, 0.2, "lowpass", 300); };
+const hop = () => tone(280, 520, 0.08, "triangle", 0.15);
+const thud = i => tone(120, 60, 0.12, "sine", Math.min(0.3, i / 2500));
+const death = () => { tone(440, 50, 0.5, "sawtooth", 0.18); noise(0.25, 0.15, "highpass", 3000); };
+const pancake = () => { tone(160, 60, 0.25, "sine", 0.35); noise(0.15, 0.25, "lowpass", 400); };
+const goalSfx = () => [523, 659, 784, 1046].forEach((f, i) => tone(f, f, 0.3, "triangle", 0.25, i * 0.09));
+
+// ---- Rendering ---------------------------------------------------------------
+function fmt(t) {
+  const m = Math.floor(t / 60), s = Math.floor(t % 60), c = Math.floor((t * 100) % 100);
+  return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0") + "." + String(c).padStart(2, "0");
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y); ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r); ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h); ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r); ctx.quadraticCurveTo(x, y, x + r, y); ctx.closePath();
+}
+function drawBackground() {
+  const c = st.cam;
+  const g = ctx.createLinearGradient(0, c.y, 0, c.y + VH);
+  g.addColorStop(0, "#2a1d34"); g.addColorStop(1, "#0b0710");
+  ctx.fillStyle = g; ctx.fillRect(c.x - 10, c.y - 10, VW + 20, VH + 20);
+  ctx.fillStyle = "rgba(255,255,255,0.03)";
+  for (let x = Math.floor(c.x / 160) * 160 - 160; x < c.x + VW; x += 160) ctx.fillRect(x, c.y, 40, VH);
+}
+function drawTiles(lvl) {
+  const c = st.cam, t = performance.now() / 1000;
+  const x0 = Math.max(0, Math.floor(c.x / TS) - 1), x1 = Math.min(lvl.w - 1, Math.floor((c.x + VW) / TS) + 1);
+  const y0 = Math.max(0, Math.floor(c.y / TS) - 1), y1 = Math.min(lvl.h - 1, Math.floor((c.y + VH) / TS) + 1);
+  for (let ty = y0; ty <= y1; ty++) for (let tx = x0; tx <= x1; tx++) {
+    const ch = lvl.grid[ty][tx], X = tx * TS, Y = ty * TS;
+    if (ch === "#") {
+      ctx.fillStyle = "#3a2f47"; ctx.fillRect(X, Y, TS, TS);
+      ctx.fillStyle = "#4c3f5e"; ctx.fillRect(X, Y, TS, 3);
+      ctx.strokeStyle = "#241d2e"; ctx.strokeRect(X + 0.5, Y + 0.5, TS - 1, TS - 1);
+    } else if (ch === "C") {
+      ctx.fillStyle = "#6b5a44"; ctx.fillRect(X, Y, TS, TS);
+      ctx.strokeStyle = "#2b2218"; ctx.beginPath();
+      ctx.moveTo(X + 4, Y + 3); ctx.lineTo(X + 12, Y + 14); ctx.lineTo(X + 9, Y + TS);
+      ctx.moveTo(X + 18, Y + 6); ctx.lineTo(X + 14, Y + 12); ctx.stroke();
+    } else if (ch === "S") {
+      ctx.fillStyle = "#3a2f47"; ctx.fillRect(X, Y + TS - 6, TS, 6);
+      ctx.fillStyle = "#d8d8e6";
+      for (let i = 0; i < 3; i++) {
+        const bx = X + i * 8;
+        ctx.beginPath(); ctx.moveTo(bx, Y + TS - 6); ctx.lineTo(bx + 4, Y + 2); ctx.lineTo(bx + 8, Y + TS - 6); ctx.fill();
+      }
+      ctx.fillStyle = "#d04040"; ctx.fillRect(X + 3, Y + 2, 2, 2); ctx.fillRect(X + 11, Y + 2, 2, 2);
+    } else if (ch === "H") {
+      ctx.fillStyle = "#3a1a10"; ctx.fillRect(X, Y, TS, TS);
+      ctx.fillStyle = "rgba(255,120,30," + (0.55 + 0.35 * Math.sin(t * 9 + tx)).toFixed(2) + ")";
+      ctx.fillRect(X + 2, Y + 4, TS - 4, TS - 8);
+      ctx.fillStyle = "#ffd36a"; ctx.fillRect(X + 6, Y + 8, 12, 6);
+    } else if (ch === "V") {
+      ctx.fillStyle = "#4a4a52"; ctx.fillRect(X, Y, TS, TS);
+      ctx.strokeStyle = "#20202a";
+      for (let i = 0; i <= TS; i += 4) { ctx.beginPath(); ctx.moveTo(X + i, Y); ctx.lineTo(X + i, Y + TS); ctx.stroke(); }
+    } else if (ch === "F" || ch === "f") {
+      ctx.fillStyle = "#2a3a4a"; ctx.fillRect(X, Y, TS, TS);
+      const a = t * 14 * (ch === "F" ? 1 : -1);
+      ctx.strokeStyle = "#9fd0e8"; ctx.lineWidth = 2; ctx.beginPath();
+      ctx.moveTo(X + 12 + Math.cos(a) * 9, Y + 12 + Math.sin(a) * 9); ctx.lineTo(X + 12 - Math.cos(a) * 9, Y + 12 - Math.sin(a) * 9);
+      ctx.stroke(); ctx.lineWidth = 1;
+    } else if (ch === "G") {
+      ctx.fillStyle = "#7fd39a"; ctx.fillRect(X + 2, Y + TS - 5, TS - 4, 5);
+      ctx.fillStyle = "rgba(143,224,160,0.25)"; ctx.fillRect(X - 4, Y - 8, TS + 8, TS + 8);
+    }
+  }
+}
+function drawZones(lvl) {
+  const t = performance.now() / 1000;
+  ctx.strokeStyle = "rgba(200,225,255,0.3)";
+  for (const v of lvl.vents) {
+    const span = v.y1 - v.y0;
+    for (let i = 0; i < 5; i++) {
+      const y = v.y1 - ((t * 120 + i * span / 5) % span);
+      ctx.beginPath(); ctx.moveTo(v.x0 + 12, y); ctx.lineTo(v.x0 + 12, y - 12); ctx.stroke();
+    }
+  }
+  ctx.strokeStyle = "rgba(170,210,240,0.25)";
+  for (const f of lvl.fans) {
+    const span = f.x1 - f.x0;
+    for (let i = 0; i < 5; i++) {
+      const off = (t * 400 + i * span / 5) % span;
+      const x = f.dir > 0 ? f.x0 + off : f.x1 - off;
+      const y = f.y0 + ((i * 17) % (f.y1 - f.y0));
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + f.dir * 14, y); ctx.stroke();
+    }
+  }
+}
+function drawCrushers(lvl) {
+  const t = performance.now() / 1000;
+  for (const c of lvl.crushers) {
+    if (c.t < 0.5) {
+      ctx.setLineDash([8, 6]); ctx.strokeStyle = "rgba(255,70,70," + (0.5 + 0.5 * Math.sin(t * 30)).toFixed(2) + ")";
+      ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(c.x0, c.dropTo + TS + 0.5); ctx.lineTo(c.x1, c.dropTo + TS + 0.5); ctx.stroke();
+      ctx.setLineDash([]); ctx.lineWidth = 1;
+    }
+    const sx = c.t < 0.5 ? Math.sin(t * 60) * 2 : 0;
+    const x = c.x0 + sx, y = c.y, w = c.x1 - c.x0;
+    ctx.fillStyle = "#554444"; ctx.fillRect(x, y, w, TS);
+    ctx.fillStyle = "#c9a227";
+    for (let i = 0; i < w; i += 12) ctx.fillRect(x + i, y + TS - 5, 6, 5);
+    ctx.strokeStyle = "#221818"; ctx.strokeRect(x + 0.5, y + 0.5, w - 1, TS - 1);
+  }
+}
+function drawLava(lvl) {
+  if (!lvl.lava) return;
+  const c = st.cam, y = lvl.lavaY, t = performance.now() / 1000;
+  const g = ctx.createLinearGradient(0, y, 0, y + 200);
+  g.addColorStop(0, "#ff7a1a"); g.addColorStop(1, "#5a1400");
+  ctx.fillStyle = g; ctx.fillRect(c.x - 10, y, VW + 20, 400);
+  ctx.fillStyle = "#ffb347"; ctx.beginPath(); ctx.moveTo(c.x - 10, y + 10);
+  for (let x = c.x - 10; x <= c.x + VW + 10; x += 20) ctx.lineTo(x, y + 6 + Math.sin(x * 0.05 + t * 4) * 4);
+  ctx.lineTo(c.x + VW + 10, y + 20); ctx.lineTo(c.x - 10, y + 20); ctx.closePath(); ctx.fill();
+}
+function drawPlayer(lvl, p) {
+  const sq = p.sq;
+  if (p.form === "ball") {
+    ctx.save(); ctx.translate(p.x, p.y);
+    ctx.scale((BALL_R * (1 + 0.25 * sq)) / BALL_R, (BALL_R * (1 - 0.25 * sq)) / BALL_R);
+    const g = ctx.createRadialGradient(-5, -5, 2, 0, 0, BALL_R);
+    g.addColorStop(0, "#ffe7a0"); g.addColorStop(1, "#b8742a");
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, 0, BALL_R, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#5a3010"; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.restore();
+  } else {
+    const w = FLAT_W * (1 - 0.06 * sq), hh = FLAT_H * (1 + 0.5 * sq);
+    const x = p.x - w / 2, y = p.y - hh / 2;
+    ctx.fillStyle = "#e7b55a"; roundRect(x, y, w, hh, 7); ctx.fill();
+    ctx.strokeStyle = "#8a5a20"; ctx.lineWidth = 1.5; ctx.stroke(); ctx.lineWidth = 1;
+    // nails poke through the mat where it lies on spikes
+    const row = Math.floor((p.y + 7) / TS);
+    ctx.fillStyle = "#d8d8e6";
+    for (let tx = Math.floor((p.x - 42) / TS); tx <= Math.floor((p.x + 42) / TS); tx++) {
+      if (cellAt(lvl, tx, row) !== "S") continue;
+      for (let i = 0; i < 3; i++) {
+        const bx = tx * TS + 2 + i * 8;
+        ctx.beginPath(); ctx.moveTo(bx, p.y + 7); ctx.lineTo(bx + 4, p.y - 3); ctx.lineTo(bx + 8, p.y + 7); ctx.fill();
+      }
+    }
+  }
+}
+function drawPartsAndPops() {
+  for (const q of st.parts) {
+    ctx.globalAlpha = Math.max(0, q.life / q.max);
+    ctx.fillStyle = q.col; ctx.fillRect(q.x, q.y, q.sz, q.sz);
+  }
+  ctx.globalAlpha = 1;
+  ctx.textAlign = "center"; ctx.font = "bold 16px monospace";
+  for (const t of st.pops) {
+    ctx.globalAlpha = Math.min(1, t.life / 0.4);
+    ctx.fillStyle = t.col; ctx.fillText(t.text, t.x, t.y);
+  }
+  ctx.globalAlpha = 1; ctx.textAlign = "left";
+}
+function drawHud(lvl) {
+  ctx.fillStyle = "#e8dcc8"; ctx.font = "14px monospace"; ctx.textBaseline = "top";
+  ctx.fillText("ROOM " + (st.room + 1) + "/" + ROOMS.length + "  " + lvl.name.toUpperCase(), 12, 10);
+  ctx.textAlign = "right";
+  ctx.fillText("TIME " + fmt(st.time) + "   DEATHS " + st.deaths, VW - 12, 10);
+  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+}
+function drawCenter(text, col, y) {
+  ctx.fillStyle = "rgba(0,0,0,0.45)"; ctx.fillRect(0, 0, VW, VH);
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillStyle = col; ctx.font = "bold 44px Georgia, serif"; ctx.fillText(text, VW / 2, y);
+  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+}
+function drawTitle() {
+  ctx.fillStyle = "#0d0911"; ctx.fillRect(0, 0, VW, VH);
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillStyle = "#e7b55a"; ctx.font = "bold 84px Georgia, serif"; ctx.fillText("FAKIR", VW / 2, VH / 2 - 40);
+  ctx.fillStyle = "#cbbfd8"; ctx.font = "16px monospace";
+  ctx.fillText("A/D move · hold SPACE/LMB: FLAT · release: BALL · W hop · click or press a key to start", VW / 2, VH / 2 + 40);
+  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+}
+function drawEnding() {
+  ctx.fillStyle = "rgba(0,0,0,0.7)"; ctx.fillRect(0, 0, VW, VH);
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillStyle = "#e7b55a"; ctx.font = "bold 56px Georgia, serif"; ctx.fillText("ENLIGHTENMENT", VW / 2, VH / 2 - 90);
+  ctx.fillStyle = "#e8dcc8"; ctx.font = "22px monospace";
+  ctx.fillText("Total time  " + fmt(st.time), VW / 2, VH / 2 - 20);
+  ctx.fillText("Deaths  " + st.deaths, VW / 2, VH / 2 + 14);
+  ctx.fillText("Best time  " + fmt(st.best), VW / 2, VH / 2 + 48);
+  ctx.fillStyle = "#cbbfd8"; ctx.font = "18px monospace";
+  ctx.fillText("R to replay", VW / 2, VH / 2 + 110);
+  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+}
+function render() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#0d0911"; ctx.fillRect(0, 0, VW, VH);
+  if (st.scene === "title" || !st.lvl) { drawTitle(); return; }
+  const lvl = st.lvl, p = st.p;
+  const sx = (Math.random() - 0.5) * st.shake * 2, sy = (Math.random() - 0.5) * st.shake * 2;
+  ctx.save();
+  ctx.translate(Math.round(-st.cam.x + sx), Math.round(-st.cam.y + sy));
+  drawBackground();
+  drawTiles(lvl);
+  drawZones(lvl);
+  drawCrushers(lvl);
+  drawLava(lvl);
+  if (!p.dead) drawPlayer(lvl, p);
+  drawPartsAndPops();
+  ctx.restore();
+  drawHud(lvl);
+  if (st.scene === "clear") drawCenter("ROOM CLEAR", "#8fe0a0", VH / 2);
+  if (st.scene === "ending") drawEnding();
+}
+
+// ---- Main loop -----------------------------------------------------------------
+let last = 0;
+function frame(ts) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, Math.max(0, (ts - (last || ts)) / 1000));
+  last = ts;
+  try { update(dt); render(); } catch (err) { console.error(err); }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

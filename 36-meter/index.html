@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>METER</title>
+<style>
+html,body{margin:0;height:100%;background:#07060d;overflow:hidden;user-select:none}
+canvas{position:fixed;left:0;top:0;width:100%;height:100%;display:block}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+'use strict';
+const W = 960, H = 600, CX = 480, CY = 300;
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+let S = 1, OX = 0, OY = 0, DPR = 1, mx = CX, my = CY;
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  cv.width = innerWidth * DPR; cv.height = innerHeight * DPR;
+  S = Math.min(innerWidth / W, innerHeight / H);
+  OX = (innerWidth - W * S) / 2; OY = (innerHeight - H * S) / 2;
+}
+addEventListener('resize', resize); resize();
+
+// ---------- helpers
+const rnd = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+const clamp01 = v => Math.max(0, Math.min(1, v));
+const mod = (a, m) => ((a % m) + m) % m;
+function pickN(arr, n) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a.slice(0, n);
+}
+const CANTOS = [
+  { name: 'I. QUARTER NOTES', sub: 'Left click only. Quarter notes on the beat.', bpm: 100, kills: 8, every: 4, max: 3 },
+  { name: 'II. HEAVY NOTES', sub: 'Right click joins in: heavy notes.', bpm: 108, kills: 8, every: 3, max: 3 },
+  { name: 'III. EIGHTH NOTES', sub: 'Eighth notes on the grid.', bpm: 116, kills: 8, every: 3, max: 3 },
+  { name: 'IV. SYNCOPATION', sub: 'Off-beat patterns and rests.', bpm: 124, kills: 8, every: 2, max: 3 },
+  { name: 'FINALE: THE EPIC', sub: 'Sixteen notes in four bars. Switch targets between sections.', bpm: 132, kills: 1, every: 3, max: 3 },
+];
+const loadBest = () => { try { return +localStorage.getItem('meter-best') || 0; } catch (e) { return 0; } };
+const saveBest = v => { try { localStorage.setItem('meter-best', String(v)); } catch (e) { /* ignore */ } };
+
+// ---------- audio: A minor pentatonic, lookahead sequencer on the audio clock
+const PENT = [0, 3, 5, 7, 10];
+const hz = k => 220 * Math.pow(2, (PENT[mod(k, 5)] + 12 * Math.floor(k / 5)) / 12);
+const PAD = [[0, 1, 3], [1, 3, 4], [2, 4, 5], [0, 2, 4]];
+let AC = null, master = null, lay = [], noiseBuf = null;
+let segs = [{ t: 0, b: 0, bpm: 100 }], pendTempo = null, s16 = 0, running = false, musicOn = false;
+let beatQ = [], lastBeatT = -1, lat = 0;
+const beatToT = b => { let s = segs[0]; for (const x of segs) { if (x.b <= b) s = x; else break; } return s.t + (b - s.b) * 60 / s.bpm; };
+const tToBeat = t => { let s = segs[0]; for (const x of segs) { if (x.t <= t) s = x; else break; } return s.b + (t - s.t) * s.bpm / 60; };
+const curBpm = t => { let s = segs[0]; for (const x of segs) { if (x.t <= t) s = x; else break; } return s.bpm; };
+
+function initAudio() {
+  if (AC) return;
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+  master = AC.createGain(); master.gain.value = 0.7; master.connect(AC.destination);
+  lay = [0, 1, 2].map(() => { const n = AC.createGain(); n.gain.value = 0; n.connect(master); return n; });
+  noiseBuf = AC.createBuffer(1, AC.sampleRate * 0.5, AC.sampleRate);
+  const d = noiseBuf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  setInterval(schedule, 25); // wake-up only; every note time comes from AC.currentTime
+}
+function startMusic(first) {
+  const b0 = first ? 0 : Math.ceil(tToBeat(AC.currentTime) / 4) * 4 + 4;
+  const t0 = first ? AC.currentTime + 0.15 : beatToT(b0);
+  segs = [{ t: t0, b: b0, bpm: 100 }]; s16 = b0 * 4; pendTempo = null; beatQ = []; running = true;
+}
+function requestTempo(bpm) {
+  pendTempo = { b: Math.ceil(tToBeat(AC.currentTime) / 4) * 4 + 4, bpm };
+}
+function schedule() {
+  if (!AC || !running) return;
+  while (true) {
+    const b = s16 / 4, t = beatToT(b);
+    if (t > AC.currentTime + 0.12) break;
+    if (pendTempo && s16 % 4 === 0 && b >= pendTempo.b) { segs.push({ t, b, bpm: pendTempo.bpm }); pendTempo = null; }
+    const s = s16 % 16, ch = PAD[Math.floor(s16 / 16) % 4];
+    if (s % 4 === 0) { kick(t); beatQ.push({ b, t }); }
+    if (s === 0) pad(t, ch, 240 / curBpm(t));
+    if (s % 4 === 2 && layers >= 1) hat(t);
+    if (layers >= 2) arp(ch[s % 3] + 5, t, s % 4 === 0 ? 0.14 : 0.09);
+    s16++;
+  }
+}
+function env(gn, t, peak, att, dec) {
+  gn.gain.setValueAtTime(0.0001, t);
+  gn.gain.exponentialRampToValueAtTime(peak, t + att);
+  gn.gain.exponentialRampToValueAtTime(0.0001, t + att + dec);
+}
+function kick(t) {
+  const o = AC.createOscillator(), gn = AC.createGain();
+  o.frequency.setValueAtTime(150, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.12);
+  env(gn, t, 0.9, 0.003, 0.3); o.connect(gn); gn.connect(master); o.start(t); o.stop(t + 0.35);
+}
+function hat(t) {
+  const s = AC.createBufferSource(), f = AC.createBiquadFilter(), gn = AC.createGain();
+  s.buffer = noiseBuf; f.type = 'highpass'; f.frequency.value = 7000;
+  env(gn, t, 0.22, 0.002, 0.05); s.connect(f); f.connect(gn); gn.connect(lay[0]);
+  s.start(t, Math.random() * 0.3, 0.08);
+}
+function pad(t, ch, dur) {
+  for (const k of ch) {
+    const o = AC.createOscillator(), gn = AC.createGain();
+    o.type = 'triangle'; o.frequency.value = hz(k) / 2;
+    gn.gain.setValueAtTime(0.0001, t); gn.gain.exponentialRampToValueAtTime(0.045, t + 0.4);
+    gn.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(gn); gn.connect(master); o.start(t); o.stop(t + dur + 0.05);
+  }
+}
+function arp(k, t, peak) {
+  const o = AC.createOscillator(), gn = AC.createGain();
+  o.type = 'triangle'; o.frequency.value = hz(k); env(gn, t, peak, 0.004, 0.12);
+  o.connect(gn); gn.connect(lay[1]); o.start(t); o.stop(t + 0.16);
+}
+function tone(k, h, t, dest, peak, dur) {
+  const o = AC.createOscillator(), f = AC.createBiquadFilter(), gn = AC.createGain();
+  o.type = h ? 'sawtooth' : 'triangle'; o.frequency.value = h ? hz(k) / 2 : hz(k);
+  f.type = 'lowpass'; f.frequency.value = h ? 1200 : 3200;
+  env(gn, t, peak, 0.01, dur);
+  o.connect(f); f.connect(gn); gn.connect(dest); o.start(t); o.stop(t + dur + 0.07);
+}
+// a player note: the melody itself, plus a doubled lead voice (audible from layer 3)
+const voice = (k, h, t) => { tone(k, h, t, master, h ? 0.3 : 0.22, h ? 0.6 : 0.4); tone(k, h, t, lay[2], 0.2, 0.5); };
+function killChord(k, t) {
+  [0, 2, 4, 5].forEach((d, i) => tone(k + d, false, t + i * 0.025, master, 0.2, 1.4));
+  kick(t);
+}
+function clash(k, t) {
+  const o = AC.createOscillator(), gn = AC.createGain(), f = AC.createBiquadFilter();
+  o.type = 'square'; o.frequency.setValueAtTime(hz(k) * 1.06, t); o.frequency.exponentialRampToValueAtTime(hz(k) * 0.9, t + 0.25);
+  f.type = 'lowpass'; f.frequency.value = 900; env(gn, t, 0.12, 0.005, 0.25);
+  o.connect(f); f.connect(gn); gn.connect(master); o.start(t); o.stop(t + 0.3);
+}
+function thud(t) {
+  const o = AC.createOscillator(), gn = AC.createGain();
+  o.frequency.setValueAtTime(110, t); o.frequency.exponentialRampToValueAtTime(35, t + 0.3);
+  env(gn, t, 0.6, 0.005, 0.35); o.connect(gn); gn.connect(master); o.start(t); o.stop(t + 0.4);
+}
+function clang(t) {
+  [880, 1320].forEach(f => {
+    const o = AC.createOscillator(), gn = AC.createGain();
+    o.type = 'sine'; o.frequency.value = f; env(gn, t, 0.15, 0.002, 0.4);
+    o.connect(gn); gn.connect(master); o.start(t); o.stop(t + 0.45);
+  });
+}
+function setLayers() { if (AC) lay.forEach((n, i) => n.gain.setTargetAtTime(layers > i ? 0.6 : 0, AC.currentTime, 0.2)); }
+
+// ---------- game state
+let state = 'title', canto = 0, ck = 0, hp = 5, combo = 0, layers = 0, score = 0, best = loadBest();
+let enemies = [], parts = [], pops = [], slashes = [], banner = null, target = null;
+let hitStop = 0, shake = 0, timer = 0, lastSpawnB = -99, sessionT0 = 0, replayT0 = 0;
+let stats = { hits: 0, miss: 0, perf: 0, maxCombo: 0, kills: 0 }, rec = [];
+
+// ---------- patterns: offsets in eighths from the pattern's first note (0 = anchor)
+function makePat(tier, minion) {
+  const pool = tier < 2 ? [2, 4, 6] : tier === 2 ? [1, 2, 3, 4, 5, 6, 7] : [1, 3, 4, 5, 6, 7];
+  const n = tier < 2 ? rnd(1, 3) : tier === 2 ? rnd(2, 4) : rnd(1, 4);
+  const offs = [0, ...pickN(pool, minion ? Math.min(n, rnd(1, 2)) : n)].sort((a, b) => a - b);
+  const notes = offs.map(o => ({ o, h: tier >= 1 && Math.random() < 0.35 }));
+  if (tier >= 1 && !notes.some(x => x.h)) notes[notes.length - 1].h = true;
+  return { notes };
+}
+function bossPat() {
+  const notes = [];
+  for (let bar = 0; bar < 4; bar++) {
+    const offs = [8 * bar, ...pickN([1, 2, 3, 4, 5, 6, 7].map(x => 8 * bar + x), 3)].sort((a, b) => a - b);
+    for (const o of offs) notes.push({ o, h: Math.random() < 0.4 });
+  }
+  return { notes };
+}
+function edgeD(a) {
+  const c = Math.abs(Math.cos(a)), s = Math.abs(Math.sin(a));
+  return Math.min(c > 1e-6 ? CX / c : 1e9, s > 1e-6 ? CY / s : 1e9) - 10;
+}
+function pickAngle() {
+  let best = 0, bestD = -1;
+  for (let i = 0; i < 12; i++) {
+    const a = Math.random() * Math.PI * 2;
+    let md = Math.PI;
+    for (const e of enemies) md = Math.min(md, Math.abs(mod(a - e.ang + Math.PI, Math.PI * 2) - Math.PI));
+    if (md > bestD) { bestD = md; best = a; }
+  }
+  return best;
+}
+function spawnEnemy(c, boss, angle) {
+  const ang = angle !== undefined ? angle : pickAngle();
+  const d = boss ? 260 : edgeD(ang);
+  const shield = !boss && c >= 1 && Math.random() < 0.25;
+  enemies.push({ d, pd: d, stepT: -1, ang, pat: boss ? bossPat() : makePat(Math.min(c, 3), c === 4),
+    p: 0, anchor: null, passes: 0, need: shield ? 2 : 1, shield, boss, base: rnd(0, 4), flash: 0 });
+}
+function beginCanto(c, restart) {
+  canto = c; ck = 0; target = null;
+  if (restart) enemies = [];
+  if (!restart && c < 5) requestTempo(CANTOS[c].bpm);
+  banner = { t: 2.2, title: (restart ? 'RETRY  ' : '') + CANTOS[c].name, sub: CANTOS[c].sub };
+  if (c === 0) for (const a of [0.4, 2.5, 4.4]) spawnEnemy(0, false, a);
+  if (c === 4) spawnEnemy(4, true, -Math.PI / 2);
+}
+function startGame() {
+  if (!AC) initAudio();
+  startMusic(!musicOn); musicOn = true;
+  state = 'play'; score = 0; stats = { hits: 0, miss: 0, perf: 0, maxCombo: 0, kills: 0 }; rec = [];
+  hp = 5; combo = 0; layers = 0; setLayers();
+  enemies = []; parts = []; pops = []; slashes = [];
+  sessionT0 = AC.currentTime; lastSpawnB = -99;
+  beginCanto(0, false);
+}
+function restartCanto() {
+  hp = 5; combo = 0; layers = 0; setLayers(); state = 'play';
+  beginCanto(canto, true);
+}
+function die() {
+  if (state !== 'play') return;
+  state = 'dead'; timer = 0.7; combo = 0;
+}
+function enterEnding() {
+  state = 'ending'; running = false; beatQ = [];
+  replayT0 = AC.currentTime + 0.3;
+  for (const r of rec) tone(r.k, r.h, replayT0 + r.t, master, r.h ? 0.3 : 0.22, r.h ? 0.6 : 0.4);
+  if (score > best) { best = score; saveBest(best); }
+}
+
+// ---------- beats: enemies step ON beats; spawns on beats
+function onBeat(b, t) {
+  for (const e of enemies.slice()) {
+    if (e.boss && b % 4) continue;
+    e.pd = e.d; e.d -= 40; e.stepT = t;
+    if (e.d <= 40) hurt(e);
+  }
+  if (state !== 'play') return;
+  const C = CANTOS[canto], m = enemies.filter(e => !e.boss).length;
+  if (b - lastSpawnB >= C.every && m < C.max && (canto === 4 || ck + m < C.kills + 2)) {
+    spawnEnemy(canto, false); lastSpawnB = b;
+  }
+}
+
+// ---------- input
+const posOf = e => ({ x: CX + Math.cos(e.ang) * e.d, y: CY + Math.sin(e.ang) * e.d });
+function shownPos(e, t) {
+  const k = e.stepT >= 0 ? clamp01((t - e.stepT) / 0.09) : 1, d = e.pd + (e.d - e.pd) * k;
+  return { x: CX + Math.cos(e.ang) * d, y: CY + Math.sin(e.ang) * d };
+}
+function nearest() {
+  let best = null, bd = 1e9;
+  for (const e of enemies) { const p = posOf(e), d = Math.hypot(p.x - mx, p.y - my); if (d < bd) { bd = d; best = e; } }
+  return best;
+}
+function tap(heavy) {
+  if (!AC || state !== 'play') return;
+  const tIn = AC.currentTime - lat / 1000;
+  const ef = tToBeat(tIn) * 2, gi = Math.round(ef);
+  const errMs = (ef - gi) * (30 / curBpm(tIn)) * 1000;
+  const e = target;
+  if (!e) return;
+  const n = e.pat.notes[e.p], L = e.boss ? 32 : 8;
+  const onGrid = Math.abs(errMs) <= 110, perf = Math.abs(errMs) <= 45;
+  const onPhase = e.p === 0 || mod(gi - e.anchor - n.o, L) === 0;
+  if (onGrid && onPhase && n.h === heavy) hit(e, gi, perf); else fail(e);
+}
+function hit(e, gi, perf) {
+  const n = e.pat.notes[e.p], now = AC.currentTime, p = posOf(e);
+  if (e.p === 0) e.anchor = gi;
+  const k = e.base + e.p;
+  e.p++; e.flash = 1; stats.hits++;
+  voice(k, n.h, now);
+  rec.push({ k, h: n.h, t: now - sessionT0 });
+  slashes.push({ x: p.x, y: p.y, a: Math.atan2(p.y - CY, p.x - CX), t: 0 });
+  sparks(p.x, p.y, n.h ? '#ffd36b' : '#eae3cf', n.h ? 10 : 5);
+  if (perf) { stats.perf++; score += 15; pop(p.x, p.y - 34, 'PERFECT', '#ffd36b'); } else score += 5;
+  if (e.boss && e.p % 4 === 0 && e.p < e.pat.notes.length) {
+    hitStop = 0.06; shake = Math.max(shake, 6); pop(CX, 158, `SECTION ${e.p / 4} / 4`, '#ffb347');
+  }
+  if (e.p === e.pat.notes.length) {
+    if (e.passes + 1 >= e.need) kill(e);
+    else { e.passes++; e.p = 0; e.anchor = null; clang(now); pop(p.x, p.y - 34, 'SHIELD HOLDS', '#8fd3ff'); }
+  }
+}
+function fail(e) {
+  const p = posOf(e);
+  stats.miss++; e.p = 0; e.anchor = null; e.passes = 0;
+  combo = 0; if (layers > 0) { layers--; setLayers(); }
+  clash(e.base, AC.currentTime); shake = Math.max(shake, 4);
+  pop(p.x, p.y - 34, 'WRONG', '#ff6b6b');
+  e.pd = e.d; e.d -= 40; e.stepT = AC.currentTime; // mistake costs an extra step
+  if (e.d <= 40) hurt(e);
+}
+function hurt(e) {
+  if (!enemies.includes(e)) return;
+  const p = posOf(e);
+  hp--; combo = 0; if (layers > 0) { layers--; setLayers(); }
+  thud(AC.currentTime); shake = Math.max(shake, 9); sparks(p.x, p.y, '#ff5566', 18);
+  pop(CX, CY - 70, '-1 HP', '#ff6b6b');
+  // a boss that reaches you re-forms at a distance (keeps the finale winnable)
+  if (e.boss) { e.d = e.pd = 260; e.stepT = -1; e.p = 0; e.anchor = null; e.passes = 0; }
+  else enemies.splice(enemies.indexOf(e), 1);
+  if (hp <= 0) die();
+}
+function kill(e) {
+  const p = posOf(e), now = AC.currentTime;
+  enemies.splice(enemies.indexOf(e), 1);
+  combo++; stats.kills++; stats.maxCombo = Math.max(stats.maxCombo, combo); ck++;
+  const gain = 100 + combo * 10; score += gain;
+  killChord(e.base, now);
+  for (const n of e.pat.notes) parts.push({ x: p.x, y: p.y, vx: (Math.random() - 0.5) * 160, vy: -60 - Math.random() * 140,
+    life: 0.9, max: 0.9, col: n.h ? '#ffd36b' : '#eae3cf', txt: n.h ? 'DUM' : 'da' });
+  sparks(p.x, p.y, '#b79cff', 24);
+  hitStop = e.boss ? 0.08 : 0.045; shake = Math.max(shake, e.boss ? 14 : 5);
+  pop(p.x, p.y - 30, '+' + gain, '#fff');
+  if (combo >= 2) pop(p.x, p.y - 58, `COMBO ${combo}`, '#ffd36b');
+  if (combo % 4 === 0 && layers < 3) { layers++; setLayers(); pop(CX, 205, `LAYER ${layers}`, '#8fd3ff'); }
+  if (e.boss) { state = 'endwait'; timer = 1.6; }
+  else if (canto < 4 && ck >= CANTOS[canto].kills) { canto++; beginCanto(canto, false); }
+}
+function sparks(x, y, col, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, v = 60 + Math.random() * 180;
+    parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 0.5, max: 0.5, col, r: 1.5 + Math.random() * 2.5 });
+  }
+}
+function pop(x, y, txt, col) { pops.push({ x, y, txt, col, life: 0.9, max: 0.9 }); }
+
+addEventListener('mousemove', e => { mx = (e.clientX - OX) / S; my = (e.clientY - OY) / S; });
+addEventListener('mousedown', e => {
+  mx = (e.clientX - OX) / S; my = (e.clientY - OY) / S;
+  if (!AC) initAudio();
+  if (state === 'title' || state === 'ending') { if (state === 'title') startGame(); return; }
+  if (state === 'play') { if (e.button === 0) tap(false); else if (e.button === 2) tap(true); }
+});
+addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('keydown', e => {
+  if (!AC) initAudio();
+  if (state === 'title') { startGame(); return; }
+  if (e.key === '[') lat = Math.max(-150, lat - 10);
+  else if (e.key === ']') lat = Math.min(150, lat + 10);
+  else if ((e.key === 'r' || e.key === 'R') && state === 'ending') startGame();
+});
+
+// ---------- update
+function update(dt) {
+  const t = AC ? AC.currentTime : 0;
+  if (AC) while (beatQ.length && beatQ[0].t <= t) { const q = beatQ.shift(); lastBeatT = q.t; if (state === 'play') onBeat(q.b, q.t); }
+  const real = dt;
+  if (hitStop > 0) { hitStop -= real; dt = 0; }
+  shake = Math.max(0, shake - real * 30);
+  if (state === 'play') target = nearest();
+  for (const s of slashes) s.t += dt;
+  slashes = slashes.filter(s => s.t < 0.2);
+  for (const p of parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 260 * dt; p.life -= dt; }
+  parts = parts.filter(p => p.life > 0);
+  for (const p of pops) { p.y -= 40 * dt; p.life -= dt; }
+  pops = pops.filter(p => p.life > 0);
+  for (const e of enemies) e.flash = Math.max(0, e.flash - dt * 4);
+  if (banner) { banner.t -= real; if (banner.t <= 0) banner = null; }
+  if (state === 'dead') { timer -= real; if (timer <= 0) restartCanto(); }
+  if (state === 'endwait') { timer -= real; if (timer <= 0) enterEnding(); }
+}
+
+// ---------- drawing
+function T(s, x, y, font, col, align = 'left', a = 1) {
+  g.save(); g.globalAlpha = a; g.font = font; g.fillStyle = col; g.textAlign = align; g.textBaseline = 'middle';
+  g.fillText(s, x, y); g.restore();
+}
+function staff(x0, y0, sp, e, r0, r1, sc) {
+  g.strokeStyle = 'rgba(234,227,207,.3)'; g.lineWidth = 1;
+  g.beginPath(); g.moveTo(x0, y0); g.lineTo(x0 + (r1 - r0) * sp, y0); g.stroke();
+  e.pat.notes.forEach((n, i) => {
+    if (n.o < r0 || n.o >= r1) return;
+    const x = x0 + (n.o - r0) * sp, done = i < e.p, col = done ? '#ffd36b' : '#eae3cf';
+    g.beginPath();
+    if (n.h) { g.arc(x, y0, 7 * sc, 0, 7); g.fillStyle = col; g.fill(); }
+    else {
+      g.arc(x, y0, 4 * sc, 0, 7); g.lineWidth = 2; g.strokeStyle = col; g.stroke();
+      if (done) { g.fillStyle = col; g.fill(); }
+    }
+    if (i === e.p) { g.beginPath(); g.arc(x, y0, 10 * sc, 0, 7); g.strokeStyle = 'rgba(255,255,255,.6)'; g.lineWidth = 1.5; g.stroke(); }
+  });
+}
+function drawEnemy(e, t) {
+  const p = shownPos(e, t), r = e.boss ? 26 : 15, tg = e === target;
+  if (tg) {
+    g.save(); g.setLineDash([6, 6]); g.lineDashOffset = -t * 40;
+    g.strokeStyle = '#ffd36b'; g.lineWidth = 2; g.beginPath(); g.arc(p.x, p.y, r + 12, 0, 7); g.stroke(); g.restore();
+  }
+  g.beginPath(); g.arc(p.x, p.y, r, 0, 7);
+  g.fillStyle = e.flash > 0.05 ? '#fff' : e.boss ? '#3a1d2e' : '#231d36'; g.fill();
+  g.strokeStyle = e.boss ? '#ffb347' : '#b79cff'; g.lineWidth = 2.5; g.stroke();
+  if (e.shield) {
+    g.beginPath(); g.arc(p.x, p.y, r + 6, 0, 7); g.strokeStyle = '#8fd3ff'; g.lineWidth = 3; g.stroke();
+    g.font = '16px sans-serif'; g.textAlign = 'center'; g.fillStyle = '#fff';
+    g.fillText('\u{1F6E1}️', p.x + r + 10, p.y - r + 2);
+  }
+  if (!e.boss) { const sp = tg ? 13 : 9; staff(p.x - 4 * sp, p.y - r - 18, sp, e, 0, 8, tg ? 1.3 : 0.9); }
+}
+function drawTitle() {
+  T('METER', CX, 220, 'bold 76px Georgia', '#ffd36b', 'center');
+  T('a rhythm duel in four cantos and a finale', CX, 268, '18px Georgia', '#eae3cf', 'center');
+  T('Left click: light note   Right click: heavy note   Aim at an enemy and tap its pattern on the beat', CX, 330, '14px Georgia', '#cfc6ae', 'center');
+  T('Click or press any key to start', CX, 392, '18px Georgia', '#ffffff', 'center', 0.55 + 0.45 * Math.sin(performance.now() / 350));
+  T('Best ' + best, CX, 430, '14px monospace', '#8d8478', 'center');
+}
+function drawPlay(t, pulse) {
+  const bn = AC ? tToBeat(t) : 0, C = CANTOS[canto];
+  for (const e of enemies) if (e.d <= 80) {
+    const p = shownPos(e, t);
+    g.strokeStyle = `rgba(255,80,80,${0.4 + 0.4 * Math.sin(t * 24)})`; g.lineWidth = 2; g.setLineDash([4, 6]);
+    g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(CX, CY); g.stroke(); g.setLineDash([]);
+  }
+  // player: poet-knight glyph with beat-pulsing ring
+  g.beginPath(); g.arc(CX, CY, 34 + pulse * 10, 0, 7);
+  g.strokeStyle = `rgba(255,211,107,${0.25 + 0.6 * pulse})`; g.lineWidth = 3; g.stroke();
+  g.fillStyle = '#d9d4c7'; g.beginPath(); g.arc(CX, CY - 2, 15, Math.PI, 0); g.fill(); g.fillRect(CX - 16, CY - 2, 32, 16);
+  g.fillStyle = '#07060d'; g.fillRect(CX - 8, CY - 6, 16, 3);
+  g.strokeStyle = '#ffd36b'; g.lineWidth = 2; g.beginPath();
+  g.moveTo(CX + 12, CY - 14); g.quadraticCurveTo(CX + 32, CY - 32, CX + 26, CY - 48); g.stroke();
+  for (const e of enemies) if (e !== target) drawEnemy(e, t);
+  if (target) drawEnemy(target, t);
+  // finale: boss pattern in four sections (one per bar), always visible
+  const bs = enemies.find(e => e.boss);
+  if (bs) {
+    const sel = Math.min(3, Math.floor(bs.p / 4));
+    g.fillStyle = 'rgba(20,14,32,.8)'; g.fillRect(CX - 96, 50, 192, 96);
+    g.fillStyle = 'rgba(255,179,71,.2)'; g.fillRect(CX - 96, 66 + sel * 20 - 9, 192, 18);
+    for (let r = 0; r < 4; r++) staff(CX - 56, 66 + r * 20, 14, bs, 8 * r, 8 * r + 8, bs === target ? 1.2 : 1);
+    ['I', 'II', 'III', 'IV'].forEach((s, r) => T(s, CX - 90, 66 + r * 20, '11px monospace', '#eae3cf'));
+  }
+  for (const s of slashes) {
+    const p = s.t / 0.2;
+    g.strokeStyle = `rgba(255,244,214,${1 - p})`; g.lineWidth = 4 * (1 - p) + 1;
+    g.beginPath(); g.arc(s.x, s.y, 22 + p * 6, s.a - 0.9, s.a + 0.9); g.stroke();
+  }
+  for (const p of parts) {
+    g.globalAlpha = clamp01(p.life / p.max); g.fillStyle = p.col;
+    if (p.txt) { g.font = 'bold 15px Georgia'; g.textAlign = 'center'; g.fillText(p.txt, p.x, p.y); }
+    else { g.beginPath(); g.arc(p.x, p.y, p.r, 0, 7); g.fill(); }
+  }
+  for (const p of pops) T(p.txt, p.x, p.y, 'bold 16px Georgia', p.col, 'center', clamp01(p.life / p.max));
+  g.globalAlpha = 1;
+  // HUD
+  T(C.name, 20, 24, 'bold 16px Georgia', '#ffd36b');
+  T(C.sub, 20, 44, '11px Georgia', '#cfc6ae');
+  g.fillStyle = 'rgba(255,255,255,.12)'; g.fillRect(20, 58, 180, 8);
+  g.fillStyle = '#ffd36b'; g.fillRect(20, 58, 180 * clamp01(ck / C.kills), 8);
+  for (let i = 0; i < 5; i++) { g.beginPath(); g.arc(28 + i * 20, 86, 6, 0, 7); if (i < hp) { g.fillStyle = '#ff6b6b'; g.fill(); } else { g.strokeStyle = '#ff6b6b'; g.stroke(); } }
+  T(`SCORE ${score}   BEST ${Math.max(best, score)}`, 20, 110, '13px monospace', '#eae3cf');
+  T(`COMBO ${combo}`, 940, 24, 'bold 20px Georgia', combo >= 4 ? '#ffd36b' : '#eae3cf', 'right');
+  for (let i = 0; i < 3; i++) { g.fillStyle = layers > i ? '#ffd36b' : 'rgba(255,255,255,.15)'; g.fillRect(820 + i * 38, 40, 30, 6); }
+  T('hats  arp  lead', 940, 56, '10px monospace', '#8d8478', 'right');
+  T(`LAT ${lat > 0 ? '+' : ''}${lat} ms  [ ]`, 20, 592, '11px monospace', '#8d8478');
+  // bottom timeline: beat ticks slide toward the now-line
+  g.strokeStyle = 'rgba(234,227,207,.25)'; g.lineWidth = 1; g.beginPath(); g.moveTo(40, 572); g.lineTo(920, 572); g.stroke();
+  for (let q = Math.floor(bn * 2) - 10; q <= Math.floor(bn * 2) + 10; q++) {
+    const x = CX + (q / 2 - bn) * 110;
+    if (x < 40 || x > 920) continue;
+    const h = q % 8 === 0 ? 14 : q % 2 === 0 ? 9 : 4;
+    g.fillStyle = q % 8 === 0 ? '#ffd36b' : 'rgba(234,227,207,.6)';
+    g.fillRect(x - 1, 572 - h / 2, 2, h);
+  }
+  g.fillStyle = `rgba(255,211,107,${0.5 + 0.5 * pulse})`; g.fillRect(CX - 1, 556, 2, 32);
+  if (banner) {
+    const a = clamp01(banner.t / 0.6);
+    T(banner.title, CX, 190, 'bold 34px Georgia', '#ffd36b', 'center', a);
+    T(banner.sub, CX, 228, '15px Georgia', '#eae3cf', 'center', a);
+  }
+  if (state === 'dead') {
+    g.fillStyle = `rgba(110,0,20,${0.6 * (1 - timer / 0.7)})`; g.fillRect(-40, -40, W + 80, H + 80);
+    T('the verse falls silent', CX, CY, 'italic 22px Georgia', '#ffffff', 'center');
+  }
+}
+function drawEnding(t) {
+  T('THE EPIC FALLS SILENT', CX, 64, 'bold 34px Georgia', '#ffd36b', 'center');
+  const att = stats.hits + stats.miss, acc = att ? Math.round(100 * stats.hits / att) : 0;
+  [`Accuracy ${acc}%`, `Perfects ${stats.perf}`, `Max combo ${stats.maxCombo}`, `Kills ${stats.kills}`, `Score ${score}    Best ${best}`]
+    .forEach((s, i) => T(s, CX, 118 + i * 26, '17px Georgia', '#eae3cf', 'center'));
+  // the performance replayed as a melody: notes scroll past the now-line
+  const now = t - replayT0;
+  g.strokeStyle = 'rgba(234,227,207,.25)'; g.lineWidth = 1; g.beginPath(); g.moveTo(40, 410); g.lineTo(920, 410); g.stroke();
+  g.fillStyle = '#ffd36b'; g.fillRect(CX - 1, 250, 2, 190);
+  for (const r of rec) {
+    const x = CX + (r.t - now) * 160, y = 410 - r.k * 8;
+    if (x < 40 || x > 920) continue;
+    g.beginPath(); g.arc(x, y, r.h ? 7 : 4, 0, 7); g.fillStyle = r.h ? '#ffd36b' : '#eae3cf'; g.fill();
+  }
+  T('R to replay', CX, 520, '18px Georgia', '#ffffff', 'center', 0.55 + 0.45 * Math.sin(performance.now() / 350));
+}
+function draw() {
+  const t = AC ? AC.currentTime : 0;
+  g.setTransform(DPR, 0, 0, DPR, 0, 0); g.fillStyle = '#07060d'; g.fillRect(0, 0, cv.width, cv.height);
+  g.setTransform(DPR * S, 0, 0, DPR * S, DPR * OX, DPR * OY);
+  g.save();
+  if (shake > 0) g.translate((Math.random() - 0.5) * shake * 2, (Math.random() - 0.5) * shake * 2);
+  const pulse = AC ? clamp01(1 - (t - lastBeatT) / 0.25) : 0;
+  const bg = g.createRadialGradient(CX, CY, 40, CX, CY, 520);
+  bg.addColorStop(0, `rgba(60,40,90,${0.3 + 0.15 * pulse})`); bg.addColorStop(1, '#07060d');
+  g.fillStyle = bg; g.fillRect(-40, -40, W + 80, H + 80);
+  if (state === 'title') drawTitle();
+  else if (state === 'ending') drawEnding(t);
+  else drawPlay(t, pulse);
+  g.restore();
+}
+
+// ---------- loop: scheduled first; dt clamped; every frame guarded
+let last = 0;
+function frame() {
+  requestAnimationFrame(frame);
+  try {
+    const now = performance.now() / 1000;
+    const dt = last ? Math.min(0.05, now - last) : 0;
+    last = now;
+    update(dt);
+    draw();
+  } catch (err) { console.error(err); }
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

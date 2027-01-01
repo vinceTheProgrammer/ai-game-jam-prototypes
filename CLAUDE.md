@@ -20,6 +20,8 @@ Goal: many cheap playable prototypes; user playtests and picks one to lock in.
 
 - Round 5 brief style (user request): prototypes show an ORIGINAL core mechanic that could carry a full game, structured as a mini-campaign with a clear beginning and end (title, 4-5 stages each adding a twist, finale, ending screen).
 
+- Round 6 (user request: more planning effort): richer briefs with a fun hypothesis, a target moment, tuning numbers, must-feel and pitfall lists, and a builder self-check; orchestrator reviews builds more carefully.
+
 ## Random theme seeding (when no idea given)
 Random Wikipedia titles: `curl -s -A game-jam-seed "https://en.wikipedia.org/w/api.php?action=query&list=random&rnnamespace=0&rnlimit=3&format=json"` + a random mechanic pick. Don't use real people as characters — use their field/topic.
 
@@ -55,3 +57,13 @@ Random Wikipedia titles: `curl -s -A game-jam-seed "https://en.wikipedia.org/w/a
 - 29-pukara (3D) — defeated enemies become stone blocks for your fortress.
 - 30-frequency — a radio dial sets what's solid; tune walls/enemies in and out.
 - 31-evergreen (3D) — throw seeds that grow into platforms, then age and crumble.
+- 32-verbum — every letter key is a different physical projectile; real words turn gold.
+- 33-fakir — one button morphs a heavy ball into a spike-safe gliding mat.
+- 34-stitch — needle trailing thread; cross your thread to loop and cinch enemies.
+- 35-route-93 (3D FP) — night drive; the pursuer exists only in the rear-view mirror.
+- 36-meter — rhythm combat: tap each enemy's displayed pattern; taps make the melody.
+- 37-keeper (3D FP) — goalkeeper reading strikers' body tells, slow-mo saves.
+- 38-luna-23 (3D) — low-gravity tether swinging; right the tipped probe.
+- 39-zid (3D FP) — one earth-wall: raise to launch enemies, shove them off the arena.
+- 40-tripwire — two drones (WASD + mouse) with a beam whose power depends on distance.
+- 41-strata — falling-sand excavation; guide relics down with collapses.

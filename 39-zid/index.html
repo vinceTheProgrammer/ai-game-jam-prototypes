@@ -1,0 +1,696 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ZID</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#05060a;color:#cfe8ff;font-family:ui-monospace,Menlo,Consolas,monospace;user-select:none}
+canvas{display:block;position:fixed;inset:0}
+#hurt{position:fixed;inset:0;pointer-events:none;background:radial-gradient(transparent 45%,rgba(230,50,20,.8));opacity:0;transition:opacity .35s}
+#cross{position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-3px 0 0 -3px;border-radius:50%;background:#fff;opacity:.75;pointer-events:none}
+#hud{position:fixed;left:14px;top:12px;pointer-events:none;font-size:13px;line-height:1.6;text-shadow:0 0 4px #000}
+#hpbar{width:220px;height:10px;background:#221;border:1px solid #567}
+#hp{height:100%;background:#d9633f}
+#wave{position:fixed;left:0;right:0;top:26%;text-align:center;font-size:44px;letter-spacing:6px;color:#bff;text-shadow:0 0 14px #3ef;opacity:0;transition:opacity .5s;pointer-events:none}
+#overlay{position:fixed;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;background:rgba(3,4,8,.72);text-align:center;cursor:pointer;padding:20px;box-sizing:border-box}
+#overlay h1{font-size:68px;margin:0 0 12px;letter-spacing:10px;color:#9ff;text-shadow:0 0 18px #3ef}
+#overlay p{font-size:15px;line-height:1.7;max-width:680px;margin:6px}
+.pop{position:fixed;transform:translate(-50%,-50%);font-weight:bold;font-size:22px;text-shadow:0 0 8px #000;pointer-events:none;transition:transform .9s ease-out,opacity .9s;white-space:nowrap}
+</style>
+</head>
+<body>
+<div id="hurt"></div><div id="cross"></div>
+<div id="hud"><div id="hpbar"><div id="hp"></div></div><div id="cool"></div><div id="info"></div></div>
+<div id="wave"></div>
+<div id="overlay"></div>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.185.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+
+const V = THREE.Vector3;
+const $ = id => document.getElementById(id);
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const rnd = (a, b) => a + Math.random() * (b - a);
+const fmt = s => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`;
+const R_ARENA = 28, GRAV = 22, WALK = 7, JUMP_V = 8, RANGE = 20, RAISE_CD = 0.45;
+const LAUNCH_UP = 13, LAUNCH_OUT = 6, SELF_UP = 17.6, SHOVE_SPD = 18, SHOVE_T = 1.2, SHOVE_CD = 2;
+const ARROW_G = 9.8, BOMB_G = 14, VOID_Y = -6, EYE = 1.6, SLAB = { w: 4, h: 3, t: 0.8, rise: 0.12 };
+const COLS = { charger: 0xd8553b, archer: 0x6bbf59, shield: 0x5f7ea8, bomber: 0x9b59b6, golem: 0x55555e };
+const WAVES = [
+  { label: 'CHARGERS', mix: { charger: 3 } },
+  { label: 'SHIELDS', mix: { charger: 2, shield: 1 } },
+  { label: 'ARCHERS', mix: { archer: 2, charger: 2 } },
+  { label: 'BOMBERS', mix: { bomber: 2, charger: 2 } },
+  { label: 'MIXED', mix: { shield: 2, archer: 2, bomber: 1 } },
+  { label: 'HORDE', mix: { charger: 4, archer: 2, bomber: 2 } },
+  { label: 'FINALE: GOLEM', mix: { golem: 1, shield: 1, archer: 1 } },
+];
+const TITLE = '<h1>ZID</h1><p>Earth-bending with one wall. Click to start.</p><p>LMB raise a slab (or punch a toppled golem\'s core) &middot; RMB shove the slab &middot; WASD move &middot; Space jump &middot; Esc pause</p><p>Launch enemies off the arena. Falling off restarts the wave.</p>';
+const PAUSE = '<h1>PAUSED</h1><p>Click to resume</p>';
+
+// ---------- renderer, scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x05060a);
+scene.fog = new THREE.FogExp2(0x05060a, 0.016);
+const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.1, 300);
+camera.rotation.order = 'YXZ';
+scene.add(new THREE.HemisphereLight(0xcfe3ff, 0x221e18, 1.0));
+const sun = new THREE.DirectionalLight(0xfff2e0, 1.2); sun.position.set(-10, 30, 15); scene.add(sun);
+addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); });
+
+// ---------- arena ----------
+const stone = new THREE.MeshStandardMaterial({ color: 0x8a8478, roughness: 0.9, flatShading: true });
+const floorMesh = new THREE.Mesh(new THREE.CylinderGeometry(R_ARENA, R_ARENA * 0.96, 2, 48), stone);
+floorMesh.position.y = -1; scene.add(floorMesh);
+const runeMat = new THREE.MeshStandardMaterial({ color: 0x102030, emissive: 0x33ddff, emissiveIntensity: 1.6 });
+for (let i = 0; i < 48; i++) {
+  if (i % 12 === 5) continue; // broken gaps in the rune ring
+  const a = i / 48 * Math.PI * 2, m = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.06, 0.2), runeMat);
+  m.position.set(Math.cos(a) * 27.3, 0.04, Math.sin(a) * 27.3); m.rotation.y = -a; scene.add(m);
+}
+const OBS = [
+  { x: 12, z: -8, r: 1.6, h: 3 }, { x: -14, z: 6, r: 1.8, h: 4.5 }, { x: 4, z: 15, r: 1.4, h: 2.2 },
+  { x: -20, z: -6, r: 1.5, h: 3.5 }, { x: -6, z: -16, r: 2, h: 1.2 }, { x: 18, z: 10, r: 2.5, h: 1 },
+  { x: 0, z: -24, r: 1.6, h: 0.9 }, { x: 24, z: -2, r: 1.6, h: 0.9 }, { x: -12, z: 23, r: 1.6, h: 0.9 }, // broken rims
+];
+const stoneLight = new THREE.MeshStandardMaterial({ color: 0x9c9686, roughness: 0.85, flatShading: true });
+for (const o of OBS) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(o.r, o.r * 1.08, o.h, 10), stoneLight);
+  m.position.set(o.x, o.h / 2, o.z); scene.add(m);
+}
+
+// ---------- shared geometry and materials ----------
+const slabGeo = new THREE.BoxGeometry(SLAB.w, SLAB.h, SLAB.t);
+const slabMat = new THREE.MeshStandardMaterial({ color: 0x8f8a7e, roughness: 0.95, flatShading: true });
+const slabGeoEdges = new THREE.EdgesGeometry(slabGeo);
+const outlineMat = new THREE.MeshBasicMaterial({ color: 0x4ef0ff, transparent: true, opacity: 0.18, depthWrite: false });
+const edgeMat = new THREE.LineBasicMaterial({ color: 0x4ef0ff });
+const preview = new THREE.Group();
+preview.add(new THREE.Mesh(slabGeo, outlineMat), new THREE.LineSegments(slabGeoEdges, edgeMat));
+scene.add(preview);
+const trajGeo = new THREE.BufferGeometry();
+const trajPos = new Float32Array(21 * 3);
+trajGeo.setAttribute('position', new THREE.BufferAttribute(trajPos, 3));
+const trajMat = new THREE.LineBasicMaterial({ color: 0xff5544, transparent: true, opacity: 0.85 });
+const traj = new THREE.Line(trajGeo, trajMat);
+traj.frustumCulled = false; traj.visible = false; scene.add(traj);
+const arrowGeo = new THREE.BoxGeometry(0.06, 0.06, 0.9), arrowMat = new THREE.MeshStandardMaterial({ color: 0x9a7a4a });
+const bombGeo = new THREE.SphereGeometry(0.28, 8, 6), bombMat = new THREE.MeshStandardMaterial({ color: 0x331111, emissive: 0xff4422, emissiveIntensity: 1.2 });
+const PGEO = new THREE.BoxGeometry(1, 1, 1), partMats = {}, ZAX = new V(0, 0, 1);
+
+// ---------- state ----------
+const P = { pos: new V(), vel: new V(), yaw: 0, pitch: 0, onGround: true, hp: 100, hurtT: -99, raiseCd: 0, shoveCd: 0, punchCd: 0 };
+const game = { wave: -1, time: 0, score: 0, combo: 0, comboT: -9, nextT: null, stats: { launches: 0, shoves: 0, voids: 0 } };
+const keys = {}, shk = new V();
+let state = 'title', slab = null, ENEM = [], ARROWS = [], BOMBS = [], PARTS = [];
+let pendingRestart = null, hitStop = 0, trauma = 0, waveTO = 0, grind = null, AC = null, last = performance.now() / 1000;
+
+// ---------- geometry helpers ----------
+function slabUV(x, z) { const dx = x - slab.cx, dz = z - slab.cz; return { u: dx * slab.tx + dz * slab.tz, v: dx * slab.nx + dz * slab.nz }; }
+function slabHit(x, z, pad) { if (!slab) return false; const { u, v } = slabUV(x, z); return Math.abs(u) <= 2 + pad && Math.abs(v) <= 0.4 + pad; }
+function surfaceTop(x, z) { // highest ground/pillar top under x,z (slab excluded; used for aiming and new slabs)
+  let s = Math.hypot(x, z) <= R_ARENA ? 0 : -Infinity;
+  for (const o of OBS) if (o.h > s && Math.hypot(x - o.x, z - o.z) < o.r) s = o.h;
+  return s;
+}
+function supportAt(x, z, y) { // surface a body standing at feet height y can step onto
+  let s = Math.hypot(x, z) <= R_ARENA ? 0 : -Infinity;
+  for (const o of OBS) if (o.h > s && o.h <= y + 0.35 && Math.hypot(x - o.x, z - o.z) < o.r) s = o.h;
+  if (slab && slab.top > s && slab.top <= y + 0.35 && slabHit(x, z, 0)) s = slab.top;
+  return s;
+}
+// Keeps a body out of pillars, rims and the slab. Bodies near the slab top are lifted onto it instead.
+function pushOut(p, vel, rad, h) {
+  let hit = false;
+  for (const o of OBS) {
+    if (p.y >= o.h - 0.35) continue;
+    const dx = p.x - o.x, dz = p.z - o.z, d = Math.hypot(dx, dz), lim = o.r + rad;
+    if (d < lim) {
+      const nx = d > 1e-4 ? dx / d : 1, nz = d > 1e-4 ? dz / d : 0;
+      p.x = o.x + nx * lim; p.z = o.z + nz * lim; hit = true;
+    }
+  }
+  if (slab && p.y < slab.top - 0.35 && p.y + h > slab.base) {
+    const { u, v } = slabUV(p.x, p.z), hw = 2 + rad, hd = 0.4 + rad;
+    if (Math.abs(u) < hw && Math.abs(v) < hd) {
+      hit = true;
+      if (p.y > slab.top - 0.9) { p.y = slab.top; if (vel.y < 0) vel.y = 0; }
+      else {
+        const pu = hw - Math.abs(u), pv = hd - Math.abs(v);
+        if (pv < pu) { const s = Math.sign(v) || 1; p.x += slab.nx * s * pv; p.z += slab.nz * s * pv; }
+        else { const s = Math.sign(u) || 1; p.x += slab.tx * s * pu; p.z += slab.tz * s * pu; }
+      }
+    }
+  }
+  return hit;
+}
+function integrate(b, dt, rad, h) {
+  b.vel.y -= GRAV * dt;
+  b.pos.addScaledVector(b.vel, dt);
+  const hit = pushOut(b.pos, b.vel, rad, h);
+  const s = supportAt(b.pos.x, b.pos.z, b.pos.y);
+  b.onGround = false;
+  if (b.vel.y <= 0 && b.pos.y <= s + 0.02) { b.pos.y = s; b.vel.y = 0; b.onGround = true; }
+  return hit;
+}
+const startOf = (e, kind) => e.pos.clone().add(new V(0, kind === 'arrow' ? 1.7 : 2.3, 0));
+const aimTarget = () => new V(P.pos.x + P.vel.x * 0.35, P.pos.y + 1, P.pos.z + P.vel.z * 0.35);
+function lob(start, target, g) {
+  const d = target.clone().sub(start), T = clamp(Math.hypot(d.x, d.z) / 18, 0.5, 1.6);
+  return { T, v: new V(d.x / T, d.y / T + 0.5 * g * T, d.z / T) };
+}
+const clampArena = (x, z) => { const k = Math.hypot(x, z) > 26.5 ? 26.5 / Math.hypot(x, z) : 1; return { x: x * k, z: z * k }; };
+const _dir = new V(), _org = new V();
+function aimPoint() { // first ground hit along the view ray within RANGE
+  camera.getWorldDirection(_dir); _org.copy(camera.position);
+  for (let t = 0.1; t <= RANGE; t += 0.1) {
+    const x = _org.x + _dir.x * t, y = _org.y + _dir.y * t, z = _org.z + _dir.z * t;
+    if (y <= surfaceTop(x, z)) return clampArena(x, z);
+  }
+  return clampArena(_org.x + _dir.x * RANGE, _org.z + _dir.z * RANGE);
+}
+function updatePreview() {
+  if (state !== 'play') { preview.visible = false; return; }
+  const a = aimPoint(); let nx = a.x - P.pos.x, nz = a.z - P.pos.z; const L = Math.hypot(nx, nz);
+  if (L < 0.25) { nx = -Math.sin(P.yaw); nz = -Math.cos(P.yaw); } else { nx /= L; nz /= L; }
+  preview.visible = true;
+  preview.position.set(a.x, surfaceTop(a.x, a.z) + SLAB.h / 2, a.z);
+  preview.rotation.y = Math.atan2(nx, nz);
+  edgeMat.color.set(P.raiseCd > 0 ? 0xff5533 : 0x4ef0ff); outlineMat.color.copy(edgeMat.color);
+}
+
+// ---------- effects ----------
+function burst(pos, n, col, spd, life, g, size) {
+  const mat = partMats[col] || (partMats[col] = new THREE.MeshBasicMaterial({ color: col }));
+  for (let i = 0; i < n; i++) {
+    const m = new THREE.Mesh(PGEO, mat); m.position.copy(pos); scene.add(m);
+    const vel = new V(rnd(-1, 1), rnd(0.2, 1), rnd(-1, 1)).normalize().multiplyScalar(spd * rnd(0.4, 1));
+    PARTS.push({ m, vel, life, max: life, g, size: size * rnd(0.6, 1.3) });
+  }
+  if (PARTS.length > 500) for (const p of PARTS.splice(0, PARTS.length - 500)) scene.remove(p.m);
+}
+function updateParts(dt) {
+  PARTS = PARTS.filter(p => {
+    p.life -= dt;
+    if (p.life <= 0) { scene.remove(p.m); return false; }
+    p.vel.y -= p.g * dt; p.m.position.addScaledVector(p.vel, dt);
+    if (p.m.position.y < 0) { p.m.position.y = 0; p.vel.y *= -0.3; p.vel.x *= 0.6; p.vel.z *= 0.6; }
+    p.m.scale.setScalar(p.size * Math.max(0.05, p.life / p.max));
+    return true;
+  });
+}
+function popup(text, color, wpos) {
+  const el = document.createElement('div');
+  el.className = 'pop'; el.textContent = text; el.style.color = color;
+  let x = innerWidth / 2 + rnd(-60, 60), y = innerHeight * 0.42;
+  if (wpos) { const v = wpos.clone().project(camera); x = (v.x * 0.5 + 0.5) * innerWidth; y = (-v.y * 0.5 + 0.5) * innerHeight; }
+  el.style.left = x + 'px'; el.style.top = y + 'px'; document.body.appendChild(el);
+  requestAnimationFrame(() => requestAnimationFrame(() => { el.style.transform = 'translate(-50%,-150%)'; el.style.opacity = '0'; }));
+  setTimeout(() => el.remove(), 1000);
+}
+function showWave(text) {
+  const w = $('wave'); w.textContent = text; w.style.opacity = 1;
+  clearTimeout(waveTO); waveTO = setTimeout(() => { w.style.opacity = 0; }, 2200);
+}
+function showOverlay(html) { const o = $('overlay'); o.innerHTML = html; o.style.display = 'flex'; }
+function hideOverlay() { $('overlay').style.display = 'none'; }
+function shake(a) { trauma = Math.min(1, trauma + a); }
+
+// ---------- audio (WebAudio, synthesized) ----------
+function initAudio() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; } }
+  if (AC.state === 'suspended') AC.resume();
+}
+function tone(f0, f1, dur, type, vol, delay = 0) {
+  if (!AC) return;
+  const t = AC.currentTime + delay, o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0008, t + dur);
+  o.connect(g).connect(AC.destination); o.start(t); o.stop(t + dur + 0.05);
+}
+function noise(dur, freq, vol, type = 'lowpass', delay = 0) {
+  if (!AC) return;
+  const n = Math.floor(AC.sampleRate * dur), buf = AC.createBuffer(1, n, AC.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+  const s = AC.createBufferSource(), f = AC.createBiquadFilter(), g = AC.createGain();
+  s.buffer = buf; f.type = type; f.frequency.value = freq; g.gain.value = vol;
+  s.connect(f).connect(g).connect(AC.destination); s.start(AC.currentTime + delay);
+}
+function grindStart() { // heavy slab grinding loop
+  if (!AC || grind) return;
+  const o = AC.createOscillator(), f = AC.createBiquadFilter(), g = AC.createGain();
+  o.type = 'sawtooth'; o.frequency.value = 45; f.type = 'lowpass'; f.frequency.value = 380;
+  g.gain.setValueAtTime(0, AC.currentTime); g.gain.linearRampToValueAtTime(0.16, AC.currentTime + 0.1);
+  o.connect(f).connect(g).connect(AC.destination); o.start(); grind = { o, g };
+}
+function grindTick() { if (grind) grind.o.frequency.value = 42 + 14 * Math.sin(game.time * 23); }
+function grindStop() {
+  if (!grind) return;
+  const { o, g } = grind; grind = null;
+  g.gain.setTargetAtTime(0, AC.currentTime, 0.05); o.stop(AC.currentTime + 0.4);
+}
+const SFX = {
+  raise: d => { const k = 1.25 - d / 20; tone(90 * k, 240 * k, 0.16, 'sawtooth', 0.16); noise(0.22, 700, 0.35); },
+  launch: n => { tone(420 + 60 * n, 1000 + 120 * n, 0.3, 'sine', 0.22); noise(0.06, 3000, 0.25, 'highpass'); },
+  hit: () => tone(700, 300, 0.08, 'square', 0.08),
+  windup: () => tone(480, 900, 0.3, 'triangle', 0.1),
+  arrow: () => noise(0.12, 2500, 0.15, 'highpass'),
+  thud: () => { tone(130, 40, 0.2, 'sine', 0.35); noise(0.12, 500, 0.3); },
+  boom: () => { tone(140, 30, 0.6, 'sine', 0.5); noise(0.6, 400, 0.6); },
+  hurt: () => tone(320, 90, 0.25, 'sawtooth', 0.2),
+  punch: () => { tone(220, 60, 0.15, 'square', 0.25); noise(0.1, 900, 0.35); },
+  crumble: () => noise(0.9, 800, 0.35),
+  void: () => tone(600, 60, 0.7, 'sine', 0.3),
+  perfect: () => { tone(660, 880, 0.12, 'triangle', 0.2); tone(990, 1320, 0.18, 'triangle', 0.2, 0.08); },
+  wave: () => { tone(220, 440, 0.3, 'triangle', 0.2); tone(330, 660, 0.3, 'triangle', 0.15, 0.15); },
+};
+
+// ---------- enemies ----------
+function spawnEnemy(kind, x, z) {
+  const root = new THREE.Group(), body = new THREE.Group();
+  root.add(body); scene.add(root);
+  const mat = new THREE.MeshStandardMaterial({ color: COLS[kind], roughness: 0.7, flatShading: true });
+  const part = (w, h, d, px, py, pz, m = mat) => { const q = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m); q.position.set(px, py, pz); body.add(q); };
+  if (kind === 'golem') {
+    part(2.4, 2.4, 1.8, 0, 1.6, 0); part(1.2, 1.0, 1.2, 0, 3.3, 0);
+    part(0.6, 2.0, 0.6, -1.7, 1.6, 0); part(0.6, 2.0, 0.6, 1.7, 1.6, 0);
+    part(0.7, 0.7, 0.2, 0, 1.8, -0.95, new THREE.MeshStandardMaterial({ color: 0xffa033, emissive: 0xff7a10, emissiveIntensity: 1.6 }));
+  } else {
+    part(0.8, 1.0, 0.6, 0, 1.0, 0); part(0.6, 0.6, 0.6, 0, 1.7, 0);
+    if (kind === 'charger') part(0.35, 0.35, 0.8, 0, 1.3, 0.6);
+    if (kind === 'archer') part(0.08, 1.2, 0.08, 0.5, 1.2, 0.25, new THREE.MeshStandardMaterial({ color: 0x4a3620 }));
+    if (kind === 'shield') part(0.12, 1.3, 0.95, 0, 1.1, 0.5, new THREE.MeshStandardMaterial({ color: 0xbfd6ff, metalness: 0.5, roughness: 0.35 }));
+    if (kind === 'bomber') part(0.6, 0.6, 0.6, 0, 1.3, -0.45, new THREE.MeshStandardMaterial({ color: 0x2a1a33 }));
+  }
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.6, 0.9, 32), new THREE.MeshBasicMaterial({ color: 0xff7755, transparent: true, opacity: 0.8, side: THREE.DoubleSide }));
+  ring.rotation.x = -Math.PI / 2; ring.position.set(x, 0.05, z); scene.add(ring);
+  const e = { kind, root, body, mat, ring, alive: true, pos: new V(x, 0, z), vel: new V(), spin: new V(), onGround: false,
+    spawnT: 0.9, stun: 0, cd: rnd(0.5, 1.5), timer: rnd(1.5, 3), spd: 4, strafe: Math.random() < 0.5 ? 1 : -1,
+    windT: 0, windDur: 1, windKind: '', hp: kind === 'golem' ? 3 : 1, launches: 0, toppled: 0, tilt: 0, owner: null };
+  ENEM.push(e); return e;
+}
+function startWindup(e, kind, dur) { e.windKind = kind; e.windT = e.windDur = dur; SFX.windup(); }
+function shootArc(e, kind) {
+  const g = kind === 'arrow' ? ARROW_G : BOMB_G, start = startOf(e, kind);
+  const { v } = lob(start, aimTarget(), g);
+  if (kind === 'arrow') {
+    const m = new THREE.Mesh(arrowGeo, arrowMat); m.position.copy(start); scene.add(m);
+    ARROWS.push({ m, pos: start, vel: v, life: 5 }); SFX.arrow();
+  } else {
+    const m = new THREE.Mesh(bombGeo, bombMat); m.position.copy(start); scene.add(m);
+    BOMBS.push({ m, pos: start, vel: v, life: 3.5, owner: e, ret: false }); SFX.hit();
+  }
+}
+function fire(e) {
+  if (e.windKind === 'melee') {
+    const big = e.kind === 'golem', reach = big ? 3.4 : 2.2, dir = new V(P.pos.x - e.pos.x, 0, P.pos.z - e.pos.z), d = dir.length();
+    if (d < reach && P.onGround) { hurt(big ? 25 : 10, big ? 'GOLEM' : 'SHIELD'); P.vel.addScaledVector(dir.normalize(), 6); P.vel.y = 3; P.onGround = false; }
+    e.cd = big ? 2.5 : 1.8;
+  } else {
+    shootArc(e, e.windKind);
+    e.timer = e.windKind === 'arrow' ? rnd(2.2, 2.8) : rnd(3, 3.6);
+  }
+}
+function kill(e, why) {
+  if (!e.alive) return;
+  e.alive = false; scene.remove(e.root); if (e.ring) scene.remove(e.ring);
+  const at = e.pos.clone().setY(e.pos.y + 1.2);
+  if (why === 'void') {
+    game.combo = game.time - game.comboT < 4 ? game.combo + 1 : 1; game.comboT = game.time;
+    const pts = 100 * game.combo; game.score += pts; game.stats.voids++;
+    popup(`VOID +${pts}${game.combo > 1 ? '  x' + game.combo : ''}`, '#ffd34e', at);
+    SFX.void(); burst(at, 18, 0x9fe8ff, 5, 0.9, 4, 0.2);
+  } else if (why === 'crush') {
+    game.score += 150; popup('CRUSHED +150', '#ff9966', at); SFX.thud(); burst(at, 22, 0xb02a1e, 7, 0.8, 16, 0.25);
+  } else {
+    game.score += 400; popup('SMASHED +400', '#ffd34e', at); burst(at, 30, 0xffaa33, 9, 0.9, 14, 0.3);
+  }
+  shake(0.4);
+}
+function topple(g) {
+  g.toppled = 9; g.launches = 0;
+  popup('TOPPLED! punch the core', '#ffb066', g.pos.clone().setY(3)); SFX.thud(); shake(0.9); hitStop = Math.max(hitStop, 0.06);
+}
+function smashSlab(e) {
+  crumble(); e.stun = 1.2; shake(0.8); popup('SMASH', '#ffb066', e.pos.clone().setY(2.5)); SFX.thud();
+}
+function updateEnemy(e, dt) {
+  if (e.spawnT > 0) { // spawn telegraph: ring, then the body grows in
+    e.spawnT -= dt;
+    e.root.scale.setScalar(Math.max(0.05, 1 - e.spawnT / 0.9));
+    e.root.position.copy(e.pos);
+    if (e.spawnT <= 0) { e.root.scale.setScalar(1); scene.remove(e.ring); e.ring = null; }
+    return;
+  }
+  e.stun = Math.max(0, e.stun - dt); e.cd = Math.max(0, e.cd - dt); e.timer -= dt;
+  const to = new V(P.pos.x - e.pos.x, 0, P.pos.z - e.pos.z), dist = to.length();
+  if (dist > 1e-3) to.divideScalar(dist); else to.set(0, 0, 1);
+  if (dist > 0.3 && e.toppled <= 0) e.root.rotation.y = Math.atan2(to.x, to.z);
+  const ready = e.onGround && e.stun <= 0 && e.toppled <= 0 && e.windT <= 0;
+  const want = new V();
+  if (ready) {
+    if (e.kind === 'charger') { e.spd = Math.min(11, e.spd + 5 * dt); want.copy(to).multiplyScalar(e.spd); }
+    else if (e.kind === 'shield') want.copy(to).multiplyScalar(3.2);
+    else if (e.kind === 'golem') want.copy(to).multiplyScalar(2);
+    else { // archer and bomber keep their distance and strafe
+      const lo = e.kind === 'archer' ? 9 : 11, sp = e.kind === 'archer' ? 4 : 3;
+      if (dist < lo) want.copy(to).multiplyScalar(-sp);
+      else if (dist > lo + 5) want.copy(to).multiplyScalar(sp * 0.75);
+      else want.set(-to.z, 0, to.x).multiplyScalar(2.2 * e.strafe);
+    }
+    const r = Math.hypot(e.pos.x, e.pos.z);
+    if (r > 23) { want.x -= e.pos.x / r * 8; want.z -= e.pos.z / r * 8; } // steer off the edges
+  }
+  if (e.onGround) { const k = Math.min(1, 8 * dt); e.vel.x += (want.x - e.vel.x) * k; e.vel.z += (want.z - e.vel.z) * k; }
+  // telegraph glow, then release
+  if (e.windT > 0) {
+    e.windT -= dt;
+    const g = 1 - Math.max(0, e.windT) / e.windDur;
+    e.mat.emissive.setRGB(g, g * 0.35, g * 0.05);
+    if (e.windT <= 0) { e.windT = 0; fire(e); }
+  } else {
+    const hot = e.kind === 'charger' && e.spd > 8 && e.stun <= 0;
+    e.mat.emissive.setRGB(hot ? 0.35 : 0, hot ? 0.08 : 0, 0);
+  }
+  if (ready) {
+    if (e.kind === 'archer' && e.timer <= 0) startWindup(e, 'arrow', 0.6);
+    if (e.kind === 'bomber' && e.timer <= 0) startWindup(e, 'bomb', 0.8);
+    if (e.kind === 'charger' && dist < 1.2 && e.cd <= 0) {
+      hurt(20, 'CHARGER'); P.vel.x += to.x * 8; P.vel.z += to.z * 8; P.vel.y = 4; P.onGround = false; e.cd = 1.2; e.spd = 4;
+    }
+    if (e.kind === 'shield' && dist < 2 && e.cd <= 0) startWindup(e, 'melee', 0.8);
+    if (e.kind === 'golem' && dist < 3.2 && e.cd <= 0) startWindup(e, 'melee', 0.9);
+    if (e.kind === 'golem' && slab && slab.k >= 1 && Math.hypot(slab.cx - e.pos.x, slab.cz - e.pos.z) < 2.1) smashSlab(e);
+  }
+  if (e.kind === 'golem') {
+    e.toppled = Math.max(0, e.toppled - dt);
+    e.tilt += ((e.toppled > 0 ? Math.PI / 2 : 0) - e.tilt) * Math.min(1, 3 * dt);
+    e.body.rotation.x = e.tilt;
+  } else if (e.onGround) e.body.rotation.set(0, 0, 0);
+  else { e.body.rotation.x += e.spin.x * dt; e.body.rotation.y += e.spin.y * dt; e.body.rotation.z += e.spin.z * dt; }
+  const hit = integrate(e, dt, 0.5, 1.8);
+  if (hit && e.kind === 'charger' && e.spd > 5) { // charger stuns itself on the wall
+    e.stun = 1.6; e.spd = 4; e.vel.set(0, 0, 0); shake(0.25); SFX.thud();
+    burst(e.pos.clone().setY(0.5), 8, 0xb9a98a, 4, 0.5, 14, 0.15);
+  }
+  if (e.pos.y < VOID_Y) { kill(e, 'void'); return; }
+  e.root.position.copy(e.pos);
+}
+function updateEnemies(dt) {
+  for (const e of ENEM) if (e.alive) updateEnemy(e, dt);
+  ENEM = ENEM.filter(e => e.alive);
+}
+function launch(b, out, up, blockH) {
+  if (!blockH) { b.vel.x += out.x; b.vel.z += out.z; }
+  b.vel.y = up; b.onGround = false;
+  if (b === P) return;
+  game.stats.launches++;
+  b.spin = new V(rnd(-9, 9), rnd(-6, 6), rnd(-9, 9));
+  if (b.kind === 'golem' && b.toppled <= 0) { b.launches++; if (b.launches >= 3) topple(b); }
+}
+function inFoot(b, pad) {
+  const { u, v } = slabUV(b.pos.x, b.pos.z);
+  return Math.abs(u) <= 2 + pad && Math.abs(v) <= 0.4 + pad && b.pos.y > slab.base - 1 && b.pos.y < slab.base + SLAB.h + 0.2;
+}
+function hurt(n, why) {
+  if (state !== 'play' || P.hp <= 0) return;
+  P.hp -= n; P.hurtT = game.time; shake(0.6); SFX.hurt();
+  popup(`-${n} ${why}`, '#ff7766', new V(P.pos.x, P.pos.y + 2, P.pos.z));
+  const h = $('hurt'); h.style.opacity = 0.9; setTimeout(() => { h.style.opacity = 0; }, 120);
+  if (P.hp <= 0) pendingRestart = 'YOU DIED';
+}
+function explode(p) {
+  burst(p, 30, 0xff9a33, 9, 0.7, 12, 0.22); burst(p, 12, 0x554444, 5, 1.0, 10, 0.3);
+  shake(0.9); SFX.boom(); hitStop = Math.max(hitStop, 0.04);
+  const dPl = new V(P.pos.x - p.x, 0, P.pos.z - p.z);
+  if (dPl.length() < 3.2 && Math.abs(P.pos.y + 1 - p.y) < 3) { hurt(25, 'BOMB'); P.vel.addScaledVector(dPl.normalize(), 9); P.vel.y = 6; P.onGround = false; }
+  for (const e of ENEM) {
+    if (!e.alive || e.spawnT > 0) continue;
+    const d = new V(e.pos.x - p.x, 0, e.pos.z - p.z);
+    if (d.length() < 3.2) launch(e, d.normalize().multiplyScalar(10), 8, false);
+  }
+}
+
+// ---------- the slab ----------
+function crumble() {
+  if (!slab) return;
+  burst(new V(slab.cx, slab.top - 1.5, slab.cz), 22, 0x8f8a7e, 4, 1.6, 22, 0.38);
+  scene.remove(slab.m); slab = null; SFX.crumble();
+}
+function raise() {
+  if (P.raiseCd > 0) return;
+  P.raiseCd = RAISE_CD;
+  const a = aimPoint();
+  let nx = a.x - P.pos.x, nz = a.z - P.pos.z; const L = Math.hypot(nx, nz);
+  if (L < 0.25) { nx = -Math.sin(P.yaw); nz = -Math.cos(P.yaw); } else { nx /= L; nz /= L; }
+  const dist = Math.hypot(a.x - P.pos.x, a.z - P.pos.z);
+  crumble();
+  const base = surfaceTop(a.x, a.z);
+  slab = { cx: a.x, cz: a.z, nx, nz, tx: nz, tz: -nx, base, k: 0, top: base, slide: 0, dustT: 0, hit: new Set(), m: new THREE.Mesh(slabGeo, slabMat) };
+  slab.m.rotation.y = Math.atan2(nx, nz); scene.add(slab.m);
+  const out = new V(nx * LAUNCH_OUT, 0, nz * LAUNCH_OUT);
+  let n = 0;
+  if (inFoot(P, 0.4)) launch(P, out, SELF_UP, false);
+  for (const e of ENEM) {
+    if (!e.alive || e.spawnT > 0 || !inFoot(e, 0.5)) continue;
+    const to = new V(P.pos.x - e.pos.x, 0, P.pos.z - e.pos.z).normalize();
+    launch(e, out, LAUNCH_UP, e.kind === 'shield' && nx * to.x + nz * to.z < -0.3); // shieldbearer: front hits do not slide it
+    n++;
+  }
+  if (n > 0) { hitStop = Math.max(hitStop, 0.05); SFX.launch(n); }
+  if (n > 1) { popup('PERFECT', '#ffe066', null); SFX.perfect(); }
+  burst(new V(a.x, base + 0.2, a.z), 26, 0xb9a98a, 6, 0.7, 12, 0.22);
+  SFX.raise(dist); shake(0.35 + 0.5 * (1 - dist / RANGE));
+}
+function shove() {
+  if (!slab || slab.k < 1 || slab.slide > 0 || P.shoveCd > 0) return;
+  P.shoveCd = SHOVE_CD; slab.slide = SHOVE_T; slab.hit = new Set();
+  game.stats.shoves++; shake(0.3); grindStart();
+}
+function updateSlab(dt) {
+  if (!slab) return;
+  if (slab.k < 1) slab.k = Math.min(1, slab.k + dt / SLAB.rise);
+  slab.top = slab.base + SLAB.h * slab.k;
+  slab.m.position.set(slab.cx, slab.top - SLAB.h / 2, slab.cz);
+  if (slab.slide <= 0) { grindStop(); return; }
+  slab.slide -= dt;
+  slab.cx += slab.nx * SHOVE_SPD * dt; slab.cz += slab.nz * SHOVE_SPD * dt;
+  slab.m.position.x = slab.cx; slab.m.position.z = slab.cz;
+  trauma = Math.max(trauma, 0.3); grindTick();
+  slab.dustT -= dt;
+  if (slab.dustT <= 0) { slab.dustT = 0.06; burst(new V(slab.cx + slab.nx * 0.4, slab.base + 0.2, slab.cz + slab.nz * 0.4), 2, 0xb9a98a, 2.5, 0.5, 10, 0.14); }
+  if (Math.hypot(slab.cx, slab.cz) > 27.5) { crumble(); return; } // slid off the edge and falls into the void
+  for (const b of [P, ...ENEM.filter(e => e.alive && e.spawnT <= 0)]) { // bulldoze
+    if (slab.hit.has(b) || b.pos.y > slab.top) continue;
+    const { u, v } = slabUV(b.pos.x, b.pos.z);
+    if (Math.abs(u) < 2.5 && v > 0.3 && v < 1.3) {
+      slab.hit.add(b);
+      const pinned = b !== P && OBS.some(o => o.h > b.pos.y - 0.2 && Math.hypot(b.pos.x - o.x, b.pos.z - o.z) < o.r + 1.1);
+      if (pinned) kill(b, 'crush');
+      else launch(b, new V(slab.nx * 16, 0, slab.nz * 16), 4.5, false);
+    }
+  }
+  for (const b of BOMBS) { // shoving sends bombs back toward their bomber
+    if (b.ret || b.pos.y > slab.top || !slabHit(b.pos.x, b.pos.z, 0.3)) continue;
+    b.ret = true;
+    const dir = b.owner && b.owner.alive ? new V(b.owner.pos.x - b.pos.x, 1.5 - b.pos.y, b.owner.pos.z - b.pos.z) : new V(slab.nx, 0.3, slab.nz);
+    b.vel.copy(dir.normalize().multiplyScalar(16)); b.vel.y += 5; SFX.hit();
+  }
+}
+
+// ---------- projectiles ----------
+function updateProjectiles(dt) {
+  const chest = new V(P.pos.x, P.pos.y + 1, P.pos.z);
+  ARROWS = ARROWS.filter(a => {
+    a.vel.y -= ARROW_G * dt; a.pos.addScaledVector(a.vel, dt); a.m.position.copy(a.pos);
+    a.m.quaternion.setFromUnitVectors(ZAX, a.vel.clone().normalize());
+    a.life -= dt;
+    let done = a.life <= 0 || a.pos.y < 0 || surfaceTop(a.pos.x, a.pos.z) >= a.pos.y;
+    if (!done && a.pos.distanceTo(chest) < 0.7) { hurt(10, 'ARROW'); done = true; }
+    else if (!done && slab && a.pos.y < slab.top && slabHit(a.pos.x, a.pos.z, 0.05)) { // the wall blocks arrows
+      burst(a.pos, 6, 0xcbb892, 3, 0.4, 10, 0.1); SFX.thud(); done = true;
+    }
+    if (done) scene.remove(a.m);
+    return !done;
+  });
+  BOMBS = BOMBS.filter(b => {
+    b.vel.y -= BOMB_G * dt; b.pos.addScaledVector(b.vel, dt); b.m.position.copy(b.pos);
+    b.life -= dt;
+    let boom = b.life <= 0 || b.pos.y < 0 || surfaceTop(b.pos.x, b.pos.z) >= b.pos.y || b.pos.distanceTo(chest) < 0.8;
+    if (!boom && b.ret) boom = ENEM.some(e => e.alive && e.spawnT <= 0 && b.pos.distanceTo(new V(e.pos.x, e.pos.y + 1, e.pos.z)) < 1.2);
+    if (!boom && !b.ret && slab && b.pos.y < slab.top && slabHit(b.pos.x, b.pos.z, 0.2)) { // bomb bounces off the wall
+      const { v } = slabUV(b.pos.x, b.pos.z), s = Math.sign(v) || 1, vn = b.vel.x * slab.nx + b.vel.z * slab.nz;
+      if (vn * s < 0) {
+        b.vel.x -= 1.6 * vn * slab.nx; b.vel.z -= 1.6 * vn * slab.nz;
+        b.pos.x += slab.nx * s * (0.6 - Math.abs(v)); b.pos.z += slab.nz * s * (0.6 - Math.abs(v));
+        SFX.hit();
+      }
+    }
+    if (boom) { explode(b.pos.clone()); scene.remove(b.m); }
+    return !boom;
+  });
+}
+
+// ---------- player ----------
+function integrateP(dt) { integrate(P, dt, 0.4, 1.7); }
+function updatePlayer(dt) {
+  const mx = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0), mz = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
+  const fx = -Math.sin(P.yaw), fz = -Math.cos(P.yaw), rx = Math.cos(P.yaw), rz = -Math.sin(P.yaw);
+  let wx = fx * mz + rx * mx, wz = fz * mz + rz * mx; const wl = Math.hypot(wx, wz);
+  if (wl > 0) { wx = wx / wl * WALK; wz = wz / wl * WALK; }
+  const k = Math.min(1, (P.onGround ? 14 : 2.2) * dt); // ground accel; air keeps launch momentum
+  P.vel.x += (wx - P.vel.x) * k; P.vel.z += (wz - P.vel.z) * k;
+  if (P.onGround && keys.Space) { P.vel.y = JUMP_V; P.onGround = false; }
+  integrateP(dt);
+  if (P.pos.y < VOID_Y) pendingRestart = 'YOU FELL';
+  if (game.time - P.hurtT > 4) P.hp = Math.min(100, P.hp + 8 * dt);
+  P.raiseCd = Math.max(0, P.raiseCd - dt); P.shoveCd = Math.max(0, P.shoveCd - dt); P.punchCd = Math.max(0, P.punchCd - dt);
+}
+
+// ---------- waves, session ----------
+function spawnWave(i) {
+  const mix = WAVES[i].mix, total = Object.values(mix).reduce((a, b) => a + b, 0);
+  let n = 0;
+  for (const kind in mix) for (let k = 0; k < mix[kind]; k++) {
+    const a = (n++ / total) * Math.PI * 2 + rnd(-0.2, 0.2);
+    spawnEnemy(kind, Math.cos(a) * 21, Math.sin(a) * 21);
+  }
+}
+function startWave(i) {
+  game.wave = i; game.nextT = null;
+  showWave(`WAVE ${i + 1} — ${WAVES[i].label}`); SFX.wave(); spawnWave(i);
+}
+function updateWaves(dt) {
+  if (game.wave < 0) return;
+  if (game.nextT === null) {
+    if (ENEM.length === 0) { if (game.wave >= WAVES.length - 1) return endGame(); game.nextT = 2; }
+  } else if ((game.nextT -= dt) <= 0) startWave(game.wave + 1);
+}
+function clearWorld() {
+  for (const e of ENEM) { scene.remove(e.root); if (e.ring) scene.remove(e.ring); }
+  ENEM = [];
+  for (const a of ARROWS) scene.remove(a.m);
+  for (const b of BOMBS) scene.remove(b.m);
+  ARROWS = []; BOMBS = [];
+  crumble();
+  P.pos.set(0, 0, 0); P.vel.set(0, 0, 0); P.onGround = true; P.hp = 100;
+  game.nextT = null; game.combo = 0;
+}
+function restartWave(msg) { clearWorld(); popup(msg, '#ff6655', null); spawnWave(game.wave); }
+function startSession() {
+  clearWorld();
+  Object.assign(game, { time: 0, score: 0, comboT: -9, stats: { launches: 0, shoves: 0, voids: 0 } });
+  state = 'play'; hideOverlay(); startWave(0);
+}
+function endGame() {
+  state = 'ending'; game.wave = -1;
+  let best = game.time;
+  try {
+    const b = parseFloat(localStorage.getItem('zid-best'));
+    if (!isNaN(b)) best = Math.min(b, game.time);
+    if (isNaN(b) || game.time < b) localStorage.setItem('zid-best', String(game.time));
+  } catch (e) { /* storage unavailable */ }
+  const s = game.stats;
+  showOverlay(`<h1>SILENT</h1><p>The arena stands silent.</p><p>Launches ${s.launches} &middot; Shoves ${s.shoves} &middot; Sent into the void ${s.voids}</p><p>Score ${game.score} &middot; Time ${fmt(game.time)} &middot; Best time ${fmt(best)}</p><p>Press R to replay</p>`);
+  document.exitPointerLock();
+}
+
+// ---------- HUD and warnings ----------
+function updateWarn() {
+  const e = ENEM.find(x => x.alive && x.windT > 0 && (x.windKind === 'arrow' || x.windKind === 'bomb'));
+  traj.visible = state === 'play' && !!e;
+  if (!e) return;
+  const g = e.windKind === 'arrow' ? ARROW_G : BOMB_G, start = startOf(e, e.windKind);
+  const { v, T } = lob(start, aimTarget(), g);
+  for (let i = 0; i <= 20; i++) {
+    const t = T * i / 20;
+    trajPos[i * 3] = start.x + v.x * t; trajPos[i * 3 + 1] = start.y + v.y * t - 0.5 * g * t * t; trajPos[i * 3 + 2] = start.z + v.z * t;
+  }
+  trajGeo.attributes.position.needsUpdate = true;
+  trajMat.color.set(e.windKind === 'arrow' ? 0xff5544 : 0xff9a33);
+}
+function updateHUD() {
+  $('hp').style.width = Math.max(0, P.hp) + '%';
+  $('cool').textContent = `RAISE ${P.raiseCd > 0 ? P.raiseCd.toFixed(1) + 's' : 'ready'}   SHOVE ${P.shoveCd > 0 ? P.shoveCd.toFixed(1) + 's' : (slab && slab.k >= 1 ? 'ready' : 'no slab')}`;
+  $('info').textContent = `WAVE ${Math.max(1, game.wave + 1)}/${WAVES.length}   SCORE ${game.score}   VOID ${game.stats.voids}   ${fmt(game.time)}`;
+  $('cross').style.background = P.raiseCd > 0 ? '#f66' : '#fff';
+}
+
+// ---------- input ----------
+function primary() { // LMB: punch a toppled golem's core up close, otherwise raise
+  for (const g of ENEM) {
+    if (!g.alive || g.kind !== 'golem' || g.toppled <= 0 || g.spawnT > 0) continue;
+    const dx = g.pos.x - P.pos.x, dz = g.pos.z - P.pos.z, d = Math.hypot(dx, dz);
+    if (d < 3.2 && P.punchCd <= 0 && (-Math.sin(P.yaw) * dx - Math.cos(P.yaw) * dz) / (d || 1) > 0.2) {
+      P.punchCd = 0.4; g.hp--;
+      const core = g.pos.clone().setY(1.8);
+      if (g.hp <= 0) kill(g, 'punch');
+      else { popup('PUNCH', '#ffd34e', core); SFX.punch(); burst(core, 16, 0xffaa33, 6, 0.5, 8, 0.2); hitStop = Math.max(hitStop, 0.06); shake(0.7); }
+      return;
+    }
+  }
+  raise();
+}
+const locked = () => document.pointerLockElement === renderer.domElement;
+addEventListener('mousedown', e => {
+  initAudio();
+  if (!locked()) { if (state !== 'ending') renderer.domElement.requestPointerLock(); return; }
+  if (state !== 'play') return;
+  if (e.button === 0) primary(); else if (e.button === 2) shove();
+});
+addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('mousemove', e => {
+  if (!locked()) return;
+  P.yaw -= e.movementX * 0.0022; P.pitch = clamp(P.pitch - e.movementY * 0.0022, -1.4, 1.4);
+});
+document.addEventListener('pointerlockchange', () => {
+  if (locked()) {
+    if (state === 'title') startSession();
+    else if (state === 'paused') { state = 'play'; hideOverlay(); }
+  } else if (state === 'play') { state = 'paused'; showOverlay(PAUSE); }
+});
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'Space') e.preventDefault();
+  if (e.code === 'KeyR' && state === 'ending') { state = 'play'; startSession(); renderer.domElement.requestPointerLock(); }
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+// ---------- main loop ----------
+function step(dt) {
+  trauma = Math.max(0, trauma - dt * 1.6);
+  let sim = dt;
+  if (hitStop > 0) { hitStop -= dt; sim = 0; }
+  if (state === 'play') {
+    game.time += sim;
+    updatePlayer(sim); updateSlab(sim); updateEnemies(sim); updateProjectiles(sim); updateWaves(sim);
+    if (pendingRestart) { const m = pendingRestart; pendingRestart = null; restartWave(m); }
+    if (state === 'play') { updatePreview(); updateWarn(); updateHUD(); }
+  } else {
+    if (state === 'title') P.yaw += dt * 0.08;
+    preview.visible = false; traj.visible = false;
+  }
+  updateParts(dt);
+  runeMat.emissiveIntensity = 1.3 + 0.4 * Math.sin(performance.now() / 300);
+  const amp = trauma * trauma * 0.35;
+  shk.set(rnd(-amp, amp), rnd(-amp, amp), rnd(-amp, amp));
+  camera.position.set(P.pos.x + shk.x, P.pos.y + EYE + shk.y, P.pos.z + shk.z);
+  camera.rotation.set(P.pitch, P.yaw, shk.x * 0.3);
+}
+function frame(ms) {
+  requestAnimationFrame(frame);
+  const now = ms / 1000, dt = Math.min(0.05, Math.max(0, now - last));
+  last = now;
+  try { step(dt); renderer.render(scene, camera); } catch (err) { console.error(err); }
+}
+showOverlay(TITLE);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
