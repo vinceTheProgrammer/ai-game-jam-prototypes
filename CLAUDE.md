@@ -101,3 +101,4 @@ Random Wikipedia titles: `curl -s -A game-jam-seed "https://en.wikipedia.org/w/a
 - 69-ventec — raid healer: physical breathing hose pinched by telegraphs.
 - 70-faller — arena PvP on a model railway; flip switches to run enemies over.
 - 71-babbler — horde shooter: call-ins are whistled birdcalls that attract bugs.
+- 72-last-round (3D, multi-file, CC0 assets, built by Opus) — Contra 3 × Sekiro/Wukong: third-person gunplay, deflect bolts back, posture and deathblows, beacons, shard drops, 2 bosses.

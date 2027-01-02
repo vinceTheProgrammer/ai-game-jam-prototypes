@@ -51,6 +51,7 @@ const ROUNDS={
 4:'Round 4: deeper concepts, combat, first-person',
 5:'Round 5: original mechanics as mini-campaigns (beginning → finale → ending)',
 6:'Round 6: deeper planning — detailed briefs with fun hypotheses, tuning numbers and feel checklists',
+10:'Round 10: one deep prototype, built by Opus instead of Haiku — a full soulslike level with CC0 models, animation, textures and audio',
 9:'Round 9: popular genres with Asmongold\'s community (MMO raids, ARPG, soulslike, monster hunting, survival, extraction, survivors-like, arena PvP, horde shooter), each bent by a random seed',
 8:'Round 8: deeper planning, built on round 7 lessons — one verb that solves many situations, clear objectives, no softlocks',
 7:'Round 7: deeper planning again, built on the round 5–6 picks — one familiar physical feel with a twist'};
@@ -104,6 +105,7 @@ const G=[
 ['68-burnsland','Burnsland',9,'Survivors-like where every kill leaves a gravestone wall; smash the graves for shrapnel chains.',[],[]],
 ['69-ventec','Ventec',9,'Raid healer: attach a breathing hose to allies and keep the line clear of boss attacks.',[],[]],
 ['70-faller','Faller',9,'Arena PvP duels on a model railway: hide behind the train and flip switches to run enemies over.',[],[]],
+['72-last-round','Last Round',10,'Contra-style run-and-gun as a fast soulslike: deflect bullets back, break posture for deathblows, rest at beacons, drop your shards when you die, and take down two bosses.',['3d'],[]],
 ['71-babbler','Babbler',9,'Horde shooter where call-in strikes are birdcalls whistled on the arrow keys, and whistling draws bugs.',[],[]],
 ['52-kuzushi','Kuzushi',8,'Judo brawl: grab charging attackers and redirect their momentum into each other or off the mat.',[],[]],
 ['53-whaleline','Whaleline',8,'Harpoon sea monsters, get towed, and swing your boat like a wrecking ball.',[],[]],
@@ -137,7 +139,7 @@ const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&qu
 function ok(g){const t=g[4];if(filter==='2d'&&t.includes('3d'))return false;if(!['all','2d'].includes(filter)&&!t.includes(filter))return false;return !q||(g[1]+' '+g[3]).toLowerCase().includes(q)}
 function render(){
   let h='';
-  for(const r of [9,8,7,6,5,4,3,2,1]){
+  for(const r of [10,9,8,7,6,5,4,3,2,1]){
     const gs=G.filter(g=>g[2]===r&&ok(g));if(!gs.length)continue;
     h+=`<h2>${esc(ROUNDS[r].split(':')[0])}</h2><p class="rnote">${esc(ROUNDS[r].split(': ')[1])}</p><div class="grid">`;
     for(const g of gs){
