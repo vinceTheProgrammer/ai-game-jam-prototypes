@@ -1,0 +1,694 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SÖL — WASD move, HOLD LEFT to dig, HOLD RIGHT to dump. Keep the sea out of your hut.</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:monospace}
+#c{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:#06121a}
+.ov{position:fixed;inset:0;z-index:10;display:none;flex-direction:column;align-items:center;justify-content:center;background:rgba(4,10,16,.84);color:#f3e7c4;text-align:center;cursor:pointer;user-select:none}
+.ov.on{display:flex}
+.ov h1{font-size:40px;margin:0 0 14px;letter-spacing:3px;color:#ffd166}
+.ov p{font-size:18px;margin:6px 0;max-width:760px;line-height:1.45}
+.ov small{opacity:.7;font-size:14px}
+.big{font-size:24px;color:#ffd166}
+</style>
+</head>
+<body>
+<canvas id="c" width="960" height="540"></canvas>
+<div id="title" class="ov on"><h1>SÖL</h1><p>WASD move, HOLD LEFT to dig, HOLD RIGHT to dump. Keep the sea out of your hut.</p><small>Click or press Space / Enter to start</small></div>
+<div id="pause" class="ov"><h1>PAUSED</h1><small>Click or press P / Esc to resume</small></div>
+<div id="end" class="ov"><h1>DAWN</h1><div id="stats"></div><small>Press R to replay</small></div>
+<script>
+'use strict';
+let last = performance.now();
+requestAnimationFrame(loop);
+
+const CW = 960, CH = 540, C = 10, NX = 96, NY = 54, N = NX * NY, HX = 485, HY = 275;
+const PAL = ['#123f63', '#1b6289', '#3a97b2', '#9c8f63', '#d8c58c', '#dccb94', '#cdb872', '#a3a85a', '#7f9a4a', '#5d7f3a'];
+const DN = { W: 'WEST', E: 'EAST', N: 'NORTH', S: 'SOUTH' };
+const UPG = ['BIGGER BUCKET', 'FASTER SHOVEL', 'WIDER SHOVEL 3x3', 'GROYNE x4'];
+const NIGHTS = [
+  { name: 'CALM', surges: 3, dirs: ['W'], base: 2, bonus: [2, 2], crabs: false, amber: 0.08 },
+  { name: 'GREED', surges: 3, dirs: ['W', 'E'], base: 2, bonus: [2, 4], crabs: false, amber: 0.08, coast: 0.3 },
+  { name: 'CRABS', surges: 3, dirs: ['N', 'S', 'E'], base: 2, bonus: [2, 4], crabs: true, amber: 0.08 },
+  { name: 'SPRING TIDE', surges: 4, dirs: ['W', 'E', 'N'], base: 3, bonus: [2, 4], crabs: true, amber: 0.08, shrink: 1.15 },
+  { name: 'STORM OF THE CENTURY', surges: 4, dirs: ['N', 'S', 'E', 'W'], base: 2, bonus: [4, 4], crabs: true, amber: 0.08 }
+];
+const HUT = [];
+for (let y = 26; y <= 28; y++) for (let x = 47; x <= 49; x++) HUT.push(y * NX + x);
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const $ = id => document.getElementById(id);
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const keys = {}, mouse = [0, 0, 0];
+const G = {
+  state: 'title', k: 0, cfg: NIGHTS[0], tide: 2, nt: 0, tt: 0, msg: '', cardMsg: '', cardT: 0, deadT: 0,
+  ht: new Int8Array(N), amb: new Uint8Array(N), post: new Uint8Array(N), tgt: new Uint8Array(N),
+  wet: new Float32Array(N), rr: new Float32Array(N), q: new Int32Array(N),
+  px: 480, py: 270, mx: 480, my: 200, bucket: 0, bucketMax: 30, digInt: 0.12, digT: 0, dumpT: 0,
+  brush: false, groyne: 0, upg: 0, amber: 0, found: 0, score: 0, sand: 0, held: 0,
+  started: 0, done: 0, nextSurge: 15, surge: null, crabs: [], crabT: 3, parts: [], pops: [],
+  shake: 0, hitstop: 0, floodT: 0, eroT: 0, lmbPrev: 0
+};
+window.G = G;
+
+function fit() {
+  const s = Math.min(innerWidth / CW, innerHeight / CH);
+  cv.style.width = CW * s + 'px'; cv.style.height = CH * s + 'px';
+}
+addEventListener('resize', fit);
+fit();
+
+function mulberry(a) {
+  return () => {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const cellOf = (x, y) => clamp(Math.floor(y / C), 0, NY - 1) * NX + clamp(Math.floor(x / C), 0, NX - 1);
+function cover(i, dir) {
+  const x = i % NX, y = (i / NX) | 0;
+  if (dir === 'W') return x / (NX - 1);
+  if (dir === 'E') return (NX - 1 - x) / (NX - 1);
+  if (dir === 'N') return y / (NY - 1);
+  return (NY - 1 - y) / (NY - 1);
+}
+// water level for one cell: tide, plus surge bonus once the wave front has reached it
+function lvl(i) {
+  const s = G.surge;
+  return G.tide + (s && s.fp > 0 && cover(i, s.dir) <= s.fp ? s.bonus : 0);
+}
+
+function genNight(k) {
+  const S = G, cfg = NIGHTS[k], rg = mulberry(101 + k * 977), p1 = rg() * 6, p2 = rg() * 6;
+  S.cfg = cfg;
+  S.ht.fill(0); S.amb.fill(0); S.post.fill(0); S.wet.fill(0); S.tgt.fill(0);
+  for (let y = 0; y < NY; y++) for (let x = 0; x < NX; x++) {
+    const i = y * NX + x;
+    const nx = (x - 47.5) / 47, ny = (y - 26.5) / 26.5, r = Math.hypot(nx, ny) * (cfg.shrink || 1);
+    S.rr[i] = r;
+    if (r >= 1 || x === 0 || y === 0 || x === NX - 1 || y === NY - 1) continue;
+    const v = 6.4 * (1 - Math.pow(r, 1.3)) + 0.6 + Math.sin(x * 0.21 + p1) * Math.sin(y * 0.37 + p2) * 1.2
+      + Math.sin((x + y) * 0.11) * 0.7 + (rg() - 0.5) * 0.9 + (k === 0 ? 1.2 : 0);
+    S.ht[i] = clamp(Math.round(v), 0, 9);
+  }
+  for (const i of HUT) S.ht[i] = 4;
+  if (k === 0) { // night 1: crown of high dunes around the hut
+    for (let y = 25; y <= 29; y++) for (let x = 45; x <= 51; x++) {
+      const d = Math.max(Math.abs(x - 48), Math.abs(y - 27)), i = y * NX + x;
+      if (d >= 2 && d <= 3) S.ht[i] = Math.max(S.ht[i], 8);
+    }
+  }
+  for (let i = 0; i < N; i++) {
+    if (S.ht[i] < 3 || HUT.includes(i)) continue;
+    if (rg() < ((k === 1 && S.rr[i] > 0.6) ? cfg.coast : cfg.amber)) S.amb[i] = 1;
+  }
+}
+
+// sea = flood fill from the map border through cells below their water level (every 0.2s)
+function flood() {
+  const S = G, t = S.tgt, q = S.q, ht = S.ht;
+  t.fill(0);
+  let qh = 0, qt = 0;
+  const ok = j => !t[j] && ht[j] < lvl(j);
+  const push = j => { t[j] = 1; q[qt++] = j; };
+  for (let i = 0; i < N; i++) {
+    const x = i % NX, y = (i / NX) | 0;
+    if ((x === 0 || y === 0 || x === NX - 1 || y === NY - 1) && ok(i)) push(i);
+  }
+  while (qh < qt) {
+    const i = q[qh++], x = i % NX, y = (i / NX) | 0;
+    if (x > 0 && ok(i - 1)) push(i - 1);
+    if (x < NX - 1 && ok(i + 1)) push(i + 1);
+    if (y > 0 && ok(i - NX)) push(i - NX);
+    if (y < NY - 1 && ok(i + NX)) push(i + NX);
+  }
+}
+
+function erode() {
+  const S = G, t = S.tgt;
+  for (let i = 0; i < N; i++) {
+    if (t[i] || S.post[i] || S.ht[i] <= 0) continue;
+    const x = i % NX, y = (i / NX) | 0;
+    if (((x > 0 && t[i - 1]) || (x < NX - 1 && t[i + 1]) || (y > 0 && t[i - NX]) || (y < NY - 1 && t[i + NX])) && Math.random() < (S.surge && S.surge.fp > 0 ? 0.25 : 0.06)) S.ht[i]--;
+  }
+}
+
+function startNight(k) {
+  genNight(k);
+  Object.assign(G, {
+    k, state: 'play', cfg: NIGHTS[k], tide: NIGHTS[k].base, nt: 0, nextSurge: 15, started: 0, done: 0,
+    surge: null, crabs: [], crabT: 3, parts: [], pops: [], hitstop: 0, floodT: 0.2, eroT: 0,
+    digT: 0, dumpT: 0, lmbPrev: 0, msg: ''
+  });
+  flood();
+}
+function startGame() {
+  Object.assign(G, { amber: 0, found: 0, score: 0, sand: 0, held: 0, upg: 0, bucket: 0, bucketMax: 30,
+    digInt: 0.12, brush: false, groyne: 0, tt: 0, shake: 0 });
+  startNight(0);
+}
+function beginPlay() {
+  sfx.init();
+  $('title').classList.remove('on');
+  startGame();
+}
+function resume() { G.state = 'play'; $('pause').classList.remove('on'); }
+function endGame() {
+  const S = G;
+  S.state = 'end';
+  let best = 0;
+  try { best = +localStorage.getItem('sol-best') || 0; } catch (e) {}
+  if (S.score > best) { best = S.score; try { localStorage.setItem('sol-best', String(best)); } catch (e) {} }
+  const tm = Math.floor(S.tt / 60) + ':' + String(Math.floor(S.tt % 60)).padStart(2, '0');
+  $('stats').innerHTML = '<p class="big">THE HUT STANDS. THE ISLAND IS SMALLER.</p>'
+    + '<p>Score ' + S.score + ' (best ' + best + ')</p>'
+    + '<p>Amber found ' + S.found + ' · Sand moved ' + S.sand + ' · Surges held ' + S.held + '</p>'
+    + '<p>Time ' + tm + '</p>';
+  $('end').classList.add('on');
+  sfx.win();
+}
+function nightDone() {
+  const S = G;
+  S.state = 'card'; S.cardT = 2.6;
+  S.cardMsg = S.k === NIGHTS.length - 1 ? 'THE STORM IS OVER' : 'DAWN — ' + S.cfg.name + ' SURVIVED';
+  sfx.win();
+}
+function die(msg) {
+  const S = G;
+  Object.assign(S, { state: 'dead', deadT: 0.8, msg, shake: 14, hitstop: 0.08 });
+  sfx.lose();
+  burst(HX, HY, 30, '#9fd8ff', 220, 200, 0.8, 3);
+}
+function skipStage() { // test hook: jump to the next surge (or end the current one)
+  const S = G;
+  if (S.surge) S.nt = Math.max(S.nt, S.surge.sT + 5);
+  else if (S.started < S.cfg.surges) S.nt = Math.max(S.nt, S.nextSurge - 6);
+}
+function buyUpgrade() {
+  const S = G, idx = S.upg % 4;
+  S.amber -= 3; S.upg++;
+  let msg;
+  if (idx === 0) { S.bucketMax += 15; msg = UPG[0]; }
+  else if (idx === 1) { S.digInt = Math.max(0.05, S.digInt * 0.7); msg = UPG[1]; }
+  else if (idx === 2 && !S.brush) { S.brush = true; msg = UPG[2]; }
+  else { S.groyne += 4; msg = UPG[3]; }
+  popup(msg, HX, HY - 60, '#ffd166');
+  sfx.amber();
+}
+// Space: buy an upgrade at the hut, otherwise place a groyne post at the cursor
+function spaceAction() {
+  const S = G;
+  if (Math.hypot(S.px - HX, S.py - HY) < 40 && S.amber >= 3) return buyUpgrade();
+  if (S.groyne <= 0 || Math.hypot(S.mx - S.px, S.my - S.py) > 80) return;
+  const i = cellOf(S.mx, S.my);
+  if (S.post[i] || HUT.includes(i)) return;
+  S.post[i] = 1; S.groyne--;
+  popup('GROYNE', S.mx, S.my - 10, '#d9a06a');
+  burst(S.mx, S.my, 8, '#e8d7a0', 90, 200, 0.4, 2);
+  sfx.thud();
+}
+
+function brushCells(cx, cy) {
+  const r = G.brush ? 1 : 0, out = [];
+  for (let y = cy - r; y <= cy + r; y++) for (let x = cx - r; x <= cx + r; x++) {
+    if (x >= 0 && y >= 0 && x < NX && y < NY) out.push(y * NX + x);
+  }
+  return out;
+}
+function doDig(cx, cy) {
+  const S = G;
+  let n = 0;
+  for (const j of brushCells(cx, cy)) {
+    if (S.bucket >= S.bucketMax) break;
+    if (S.post[j] || S.ht[j] <= 0) continue;
+    S.ht[j]--; S.bucket++; S.sand++; n++;
+    if (S.amb[j]) {
+      S.amb[j] = 0; S.amber++; S.found++; S.score += 50;
+      const x = (j % NX) * C + 5, y = ((j / NX) | 0) * C + 5;
+      popup('+AMBER', x, y - 8, '#ffd24a');
+      burst(x, y, 16, '#ffd24a', 140, 60, 0.6, 3);
+      S.hitstop = 0.05;
+      sfx.amber();
+    }
+  }
+  if (n) { sfx.crunch(S.bucket / S.bucketMax); sandFly(cx * C + 5, cy * C + 5, undefined, undefined, Math.min(n, 4)); }
+}
+function doDump(cx, cy) {
+  const S = G;
+  let n = 0;
+  for (const j of brushCells(cx, cy)) {
+    if (S.bucket <= 0) break;
+    if (S.post[j] || S.ht[j] >= 9) continue;
+    S.ht[j]++; S.bucket--; n++;
+  }
+  if (n) { sfx.dump(); sandFly(S.px, S.py, cx * C + 5, cy * C + 5, Math.min(n, 4)); }
+}
+function burst(x, y, n, col, spd, g, life, sz) {
+  for (let k = 0; k < n; k++) {
+    const a = Math.random() * 6.283, v = spd * (0.3 + Math.random() * 0.7), l = life * (0.6 + Math.random() * 0.6);
+    G.parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, g, life: l, max: l, col, sz });
+  }
+}
+function sandFly(x, y, tx, ty, n) {
+  for (let k = 0; k < n; k++) {
+    const l = 0.3 + Math.random() * 0.2;
+    G.parts.push({ x: x + (Math.random() - 0.5) * 6, y: y + (Math.random() - 0.5) * 6, tx, ty, sand: true, life: l, max: l, col: '#e8d7a0', sz: 2 });
+  }
+}
+function popup(s, x, y, col) { G.pops.push({ s, x, y, life: 0.9, col: col || '#fff' }); }
+function updParts(dt) {
+  const S = G;
+  for (const p of S.parts) {
+    if (p.sand) {
+      const tx = p.tx === undefined ? S.px : p.tx, ty = p.ty === undefined ? S.py : p.ty;
+      p.x += (tx - p.x) * Math.min(1, dt * 9); p.y += (ty - p.y) * Math.min(1, dt * 9);
+    } else { p.vy += p.g * dt; p.x += p.vx * dt; p.y += p.vy * dt; }
+    p.life -= dt;
+  }
+  S.parts = S.parts.filter(p => p.life > 0);
+  for (const p of S.pops) { p.y -= 30 * dt; p.life -= dt; }
+  S.pops = S.pops.filter(p => p.life > 0);
+}
+
+function spawnCrab() {
+  for (let t = 0; t < 300; t++) {
+    const x = (Math.random() * NX) | 0, y = (Math.random() * NY) | 0, i = y * NX + x;
+    if (G.ht[i] < 1 || G.ht[i] > 3 || G.tgt[i] || Math.hypot(x - 48, y - 27) < 20) continue;
+    if (t < 200 && x > 12 && x < NX - 13 && y > 9 && y < NY - 10) continue; // prefer the beach
+    G.crabs.push({ x: x * C + 5, y: y * C + 5, st: 'walk', flip: 0, dig: 0, life: 0, dead: false, ph: Math.random() * 6 });
+    return;
+  }
+}
+function updateCrab(c, dt) {
+  const S = G;
+  c.life += dt;
+  if (c.life > 40) { c.dead = true; return; }
+  if (c.st === 'flip') { c.flip -= dt; if (c.flip <= 0) c.st = 'walk'; return; }
+  if (S.tgt[cellOf(c.x, c.y)]) { c.dead = true; burst(c.x, c.y, 8, '#cfefff', 90, 300, 0.4, 2); return; }
+  const dx = HX - c.x, dy = HY - c.y, d = Math.hypot(dx, dy);
+  if (d < 26) {
+    c.st = 'dig';
+    c.dig -= dt;
+    if (c.dig <= 0) { c.dig = 0.8; digHut(c); }
+  } else {
+    c.st = 'walk';
+    c.x += dx / d * 34 * dt; c.y += dy / d * 34 * dt;
+  }
+}
+function digHut(c) {
+  const x = 48 + ((Math.random() * 7) | 0) - 3, y = 27 + ((Math.random() * 7) | 0) - 3, i = y * NX + x;
+  if (G.post[i] || G.ht[i] <= 0) return;
+  G.ht[i]--;
+  burst(c.x, c.y, 4, '#e8d7a0', 40, 120, 0.35, 2);
+  sfx.crunch(0.2);
+}
+function hitCrab(c) {
+  if (c.st === 'flip') {
+    c.dead = true; G.score += 50;
+    popup('CRAB!', c.x, c.y - 10, '#ffb347');
+    burst(c.x, c.y, 14, '#d0502a', 120, 200, 0.5, 2);
+    G.hitstop = 0.05;
+    sfx.hit();
+  } else {
+    c.st = 'flip'; c.flip = 4;
+    popup('FLIP!', c.x, c.y - 10, '#ffd166');
+    G.hitstop = 0.06; G.shake = 4;
+    sfx.flip();
+  }
+}
+
+function surgeUpdate(dt) {
+  const S = G, cfg = S.cfg;
+  if (!S.surge && S.started < cfg.surges && S.nt >= S.nextSurge - 6) {
+    const dir = cfg.dirs[(Math.random() * cfg.dirs.length) | 0];
+    S.surge = { sT: S.nextSurge, dir, bonus: cfg.bonus[0] + Math.round(Math.random() * (cfg.bonus[1] - cfg.bonus[0])), fp: 0, hit: false, sirenT: 0 };
+    S.started++;
+    sfx.siren();
+  }
+  const s = S.surge;
+  if (!s) return;
+  const el = S.nt - s.sT;
+  if (el < 0) {
+    s.sirenT -= dt;
+    if (s.sirenT <= 0) { s.sirenT = 1.2; sfx.siren(); }
+    return;
+  }
+  s.fp = Math.min(1.1, el / 2);
+  if (!s.hit && s.fp >= 0.35) {
+    s.hit = true;
+    S.shake = 8; S.hitstop = 0.07;
+    sfx.crash();
+    popup('SURGE!', CW / 2, 120, '#9fe8ff');
+  }
+  for (let k = 0; k < 25 && S.parts.length < 400; k++) {
+    const i = (Math.random() * N) | 0, x = i % NX, y = (i / NX) | 0;
+    if (!S.tgt[i] || x < 1 || y < 1 || x >= NX - 1 || y >= NY - 1) continue;
+    if (![i - 1, i + 1, i - NX, i + NX].some(j => !S.tgt[j] && S.ht[j] >= 3)) continue;
+    S.parts.push({ x: x * C + 5, y: y * C + 5, vx: (Math.random() - 0.5) * 60, vy: -60 - Math.random() * 90, g: 300, life: 0.5, max: 0.5, col: '#eaf8ff', sz: 2.5 });
+  }
+  if (el >= 5) {
+    S.surge = null;
+    S.done++; S.held++; S.score += 200;
+    S.nextSurge = s.sT + 20 + Math.random() * 5;
+    popup('SURGE HELD!', CW / 2, 300, '#9ff');
+    if (S.done >= cfg.surges) nightDone();
+  }
+}
+
+function play(dt) {
+  const S = G, cfg = S.cfg;
+  S.nt += dt; S.tt += dt;
+  S.tide = cfg.base + Math.sin(S.nt * Math.PI / 20);
+
+  let ax = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0), ay = (keys.KeyS ? 1 : 0) - (keys.KeyW ? 1 : 0);
+  if (ax && ay) { ax *= 0.7071; ay *= 0.7071; }
+  const sp = 140 * (S.tgt[cellOf(S.px, S.py)] ? 0.5 : 1);
+  S.px = clamp(S.px + ax * sp * dt, 4, CW - 4);
+  S.py = clamp(S.py + ay * sp * dt, 4, CH - 4);
+
+  const cx = clamp(Math.floor(S.mx / C), 0, NX - 1), cy = clamp(Math.floor(S.my / C), 0, NY - 1);
+  const near = Math.hypot(S.mx - S.px, S.my - S.py) <= 80;
+  const over = S.crabs.find(c => !c.dead && Math.hypot(c.x - S.mx, c.y - S.my) < 14);
+  if (mouse[0] && !S.lmbPrev && over && near) hitCrab(over);
+  S.lmbPrev = mouse[0];
+
+  if (mouse[0] && near && !over) {
+    S.dumpT = 0; S.digT -= dt;
+    while (S.digT <= 0) { S.digT += S.digInt; doDig(cx, cy); }
+  } else S.digT = 0;
+  if (mouse[2] && !mouse[0] && near) {
+    S.dumpT -= dt;
+    while (S.dumpT <= 0) { S.dumpT += S.digInt; doDump(cx, cy); }
+  } else S.dumpT = 0;
+
+  if (cfg.crabs && S.nt > 6) {
+    S.crabT -= dt;
+    if (S.crabT <= 0) { S.crabT = 12; if (S.crabs.length < 3) spawnCrab(); }
+  }
+  for (const c of S.crabs) updateCrab(c, dt);
+  S.crabs = S.crabs.filter(c => !c.dead);
+
+  surgeUpdate(dt);
+  if (S.state !== 'play') return;
+
+  S.floodT += dt;
+  if (S.floodT >= 0.2) { S.floodT = 0; flood(); }
+  if (S.surge && S.surge.fp > 0) {
+    S.eroT += dt;
+    if (S.eroT >= 1) { S.eroT -= 1; erode(); }
+  }
+  const st = dt / 0.3; // water animates in over 0.3s
+  for (let i = 0; i < N; i++) {
+    const d = S.tgt[i] - S.wet[i];
+    if (d) S.wet[i] += clamp(d, -st, st);
+  }
+  if (HUT.some(i => S.tgt[i])) die('THE SEA TOOK THE HUT');
+}
+
+function update(dt) {
+  const S = G;
+  if (S.shake > 0) S.shake = Math.max(0, S.shake - dt * 40);
+  updParts(dt);
+  if (S.state === 'dead') { S.deadT -= dt; if (S.deadT <= 0) startNight(S.k); return; }
+  if (S.state === 'card') {
+    S.cardT -= dt;
+    if (S.cardT <= 0) { if (S.k + 1 < NIGHTS.length) startNight(S.k + 1); else endGame(); }
+    return;
+  }
+  if (S.state !== 'play') return;
+  if (S.hitstop > 0) { S.hitstop -= dt; return; }
+  play(dt);
+}
+
+function drawTerrain() {
+  const ht = G.ht, lp = new Path2D(), dp = new Path2D();
+  for (let y = 0; y < NY; y++) for (let x = 0; x < NX; x++) {
+    const i = y * NX + x, h = ht[i];
+    ctx.fillStyle = PAL[h];
+    ctx.fillRect(x * C, y * C, C, C);
+    if (x < NX - 1 && ht[i + 1] !== h) { const p = h > ht[i + 1] ? lp : dp; p.moveTo((x + 1) * C, y * C); p.lineTo((x + 1) * C, (y + 1) * C); }
+    if (y < NY - 1 && ht[i + NX] !== h) { const p = h > ht[i + NX] ? lp : dp; p.moveTo(x * C, (y + 1) * C); p.lineTo((x + 1) * C, (y + 1) * C); }
+  }
+  ctx.lineWidth = 1.2;
+  ctx.strokeStyle = 'rgba(255,250,225,.4)'; ctx.stroke(lp);
+  ctx.strokeStyle = 'rgba(30,20,8,.45)'; ctx.stroke(dp);
+}
+function drawWater() {
+  const S = G, now = S.tt;
+  for (let y = 0; y < NY; y++) for (let x = 0; x < NX; x++) {
+    const i = y * NX + x, w = S.wet[i];
+    if (w < 0.01) continue;
+    ctx.globalAlpha = 0.85 * w;
+    ctx.fillStyle = '#2377a6';
+    ctx.fillRect(x * C, y * C, C, C);
+    if (w > 0.5) { // white foam on the edge facing dry land
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = 'rgba(255,255,255,' + (0.35 + 0.3 * Math.sin(now * 7 + i * 0.7)).toFixed(2) + ')';
+      if (x < NX - 1 && S.wet[i + 1] < 0.5) ctx.fillRect((x + 1) * C - 3, y * C, 3, C);
+      if (x > 0 && S.wet[i - 1] < 0.5) ctx.fillRect(x * C, y * C, 3, C);
+      if (y < NY - 1 && S.wet[i + NX] < 0.5) ctx.fillRect(x * C, (y + 1) * C - 3, C, 3);
+      if (y > 0 && S.wet[i - NX] < 0.5) ctx.fillRect(x * C, y * C, C, 3);
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+function drawStakes() {
+  for (let i = 0; i < N; i++) {
+    if (!G.post[i]) continue;
+    const x = (i % NX) * C, y = ((i / NX) | 0) * C;
+    ctx.fillStyle = '#6b4a2b'; ctx.fillRect(x + 3, y - 1, 4, C + 2);
+    ctx.fillStyle = '#a9783f'; ctx.beginPath(); ctx.arc(x + 5, y + 1, 3, 0, 6.3); ctx.fill();
+  }
+}
+function drawHut() {
+  ctx.fillStyle = '#9a6536'; ctx.fillRect(472, 282, 26, 18);
+  ctx.fillStyle = '#5b3a22'; ctx.beginPath(); ctx.moveTo(468, 284); ctx.lineTo(485, 262); ctx.lineTo(502, 284); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#2b1a0e'; ctx.fillRect(481, 288, 8, 12);
+  ctx.fillStyle = '#ffe9a8'; ctx.fillRect(476, 286, 3, 3); ctx.fillRect(491, 286, 3, 3);
+}
+function drawAmber() { // hidden amber shows only as a glint when you are near
+  const S = G;
+  for (let i = 0; i < N; i++) {
+    if (!S.amb[i]) continue;
+    const x = (i % NX) * C + 5, y = ((i / NX) | 0) * C + 5;
+    if (Math.hypot(x - S.px, y - S.py) > 100) continue;
+    const ph = (S.tt * 1.2 + i * 0.37) % 3;
+    if (ph < 0.3) {
+      const a = 1 - ph / 0.3;
+      ctx.fillStyle = 'rgba(255,220,90,' + (a * 0.6).toFixed(2) + ')';
+      ctx.beginPath(); ctx.arc(x, y, 3 + (1 - a) * 5, 0, 6.3); ctx.fill();
+    }
+  }
+}
+function drawCrabs() {
+  for (const c of G.crabs) {
+    const fl = c.st === 'flip', w = Math.sin(G.tt * 14 + c.ph) * 2;
+    ctx.save(); ctx.translate(c.x, c.y);
+    ctx.strokeStyle = fl ? '#f2d0b0' : '#7a2418'; ctx.lineWidth = 1.3;
+    for (let k = -1; k <= 1; k += 2) for (let j = 0; j < 2; j++) {
+      ctx.beginPath(); ctx.moveTo(k * 3, j * 2 - 1);
+      ctx.lineTo(k * 8, fl ? -6 - j * 2 : j * 3 - 1 + w * (j ? 1 : -1));
+      ctx.stroke();
+    }
+    ctx.fillStyle = fl ? '#f2d0b0' : '#d0502a';
+    ctx.beginPath(); ctx.ellipse(0, 0, 5.5, 4, 0, 0, 6.3); ctx.fill();
+    if (fl) { ctx.fillStyle = '#ffd166'; ctx.font = 'bold 10px monospace'; ctx.fillText('* *', -7, -9); }
+    ctx.restore();
+  }
+}
+function drawPlayer() {
+  const S = G;
+  const dx = S.mx - S.px, dy = S.my - S.py, d = Math.hypot(dx, dy) || 1, ux = dx / d, uy = dy / d;
+  const near = d <= 80, working = mouse[0] || mouse[2];
+  ctx.strokeStyle = 'rgba(255,255,255,' + (near ? 0.35 : 0.12) + ')';
+  ctx.setLineDash([4, 5]); ctx.beginPath(); ctx.arc(S.px, S.py, 80, 0, 6.3); ctx.stroke(); ctx.setLineDash([]);
+  const cx = clamp(Math.floor(S.mx / C), 0, NX - 1), cy = clamp(Math.floor(S.my / C), 0, NY - 1);
+  const half = S.brush ? 1 : 0, w = S.brush ? 3 : 1;
+  ctx.strokeStyle = near ? '#ffd166' : '#777';
+  ctx.strokeRect(clamp(cx - half, 0, NX - w) * C + 0.5, clamp(cy - half, 0, NY - w) * C + 0.5, w * C - 1, w * C - 1);
+  const reach = 14 + (working ? 4 + 2 * Math.sin(S.tt * 20) : 0);
+  ctx.fillStyle = '#f4e3b5'; ctx.strokeStyle = '#221'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(S.px, S.py, 5, 0, 6.3); ctx.fill(); ctx.stroke();
+  ctx.strokeStyle = '#6b4b2a'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.moveTo(S.px + ux * 6, S.py + uy * 6); ctx.lineTo(S.px + ux * reach, S.py + uy * reach); ctx.stroke();
+  ctx.strokeStyle = '#b8c4c8'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(S.px + ux * reach, S.py + uy * reach); ctx.lineTo(S.px + ux * (reach + 6), S.py + uy * (reach + 6)); ctx.stroke();
+}
+function drawParts() {
+  for (const p of G.parts) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, p.life / p.max));
+    ctx.fillStyle = p.col;
+    ctx.fillRect(p.x - p.sz / 2, p.y - p.sz / 2, p.sz, p.sz);
+  }
+  ctx.textAlign = 'center'; ctx.font = 'bold 15px monospace';
+  for (const p of G.pops) {
+    ctx.globalAlpha = Math.min(1, p.life * 2);
+    ctx.fillStyle = p.col; ctx.fillText(p.s, p.x, p.y);
+  }
+  ctx.globalAlpha = 1; ctx.textAlign = 'left';
+}
+function drawSurge() {
+  const s = G.surge;
+  if (!s) return;
+  if (s.sT > G.nt) { // warning: red pulse, direction arrow, countdown
+    const pulse = 0.5 + 0.5 * Math.sin(G.tt * 10);
+    const A = { W: [30, 270, 0], E: [930, 270, Math.PI], N: [480, 30, Math.PI / 2], S: [480, 510, -Math.PI / 2] }[s.dir];
+    ctx.fillStyle = 'rgba(255,60,40,' + (0.08 + 0.1 * pulse).toFixed(2) + ')';
+    ctx.fillRect(0, 0, CW, CH);
+    ctx.save(); ctx.translate(A[0], A[1]); ctx.rotate(A[2]);
+    ctx.fillStyle = 'rgba(255,80,60,' + (0.6 + 0.4 * pulse).toFixed(2) + ')';
+    ctx.beginPath(); ctx.moveTo(18, 0); ctx.lineTo(-10, -14); ctx.lineTo(-4, 0); ctx.lineTo(-10, 14); ctx.closePath(); ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = '#ff9a80'; ctx.font = 'bold 16px monospace'; ctx.textAlign = 'center';
+    ctx.fillText(Math.ceil(s.sT - G.nt) + 's', A[0], A[1] + (s.dir === 'S' ? -28 : 34));
+    ctx.textAlign = 'left';
+  } else { // wave front sweeping in from its side
+    const f = s.fp;
+    ctx.fillStyle = 'rgba(230,250,255,0.22)';
+    if (s.dir === 'W') ctx.fillRect(f * CW - 8, 0, 16, CH);
+    else if (s.dir === 'E') ctx.fillRect(CW - f * CW - 8, 0, 16, CH);
+    else if (s.dir === 'N') ctx.fillRect(0, f * CH - 8, CW, 16);
+    else ctx.fillRect(0, CH - f * CH - 8, CW, 16);
+  }
+}
+function drawHUD() {
+  const S = G, cfg = S.cfg;
+  if (S.state === 'title') return;
+  ctx.textAlign = 'left'; ctx.fillStyle = '#f3e7c4'; ctx.font = 'bold 15px monospace';
+  ctx.fillText('NIGHT ' + (S.k + 1) + '/5 — survive ' + cfg.surges + ' surges: ' + S.done + '/' + cfg.surges, 12, 22);
+  ctx.textAlign = 'right';
+  ctx.fillText('AMBER ' + S.amber + '   SCORE ' + S.score, 910, 22);
+  const gy = h => 480 - clamp(h, 0, 9) * 46.7; // tide gauge
+  ctx.fillStyle = 'rgba(0,0,0,.45)'; ctx.fillRect(926, 60, 18, 420);
+  ctx.fillStyle = '#2f86b8'; ctx.fillRect(926, gy(S.tide), 18, 480 - gy(S.tide));
+  if (S.surge && S.surge.fp > 0) {
+    const sl = S.tide + S.surge.bonus;
+    ctx.fillStyle = 'rgba(160,230,255,.6)'; ctx.fillRect(926, gy(sl), 18, gy(S.tide) - gy(sl));
+  }
+  ctx.font = '12px monospace'; ctx.textAlign = 'right'; ctx.fillText('TIDE', 944, 52);
+  ctx.textAlign = 'left'; ctx.fillText('SAND', 12, 502); // sand bucket
+  ctx.strokeStyle = '#f3e7c4'; ctx.strokeRect(12, 506, 140, 12);
+  ctx.fillStyle = '#e8c766'; ctx.fillRect(12, 506, 140 * S.bucket / S.bucketMax, 12);
+  ctx.textAlign = 'center'; ctx.font = 'bold 15px monospace'; ctx.fillStyle = '#9fe8ff';
+  let hint = '';
+  if (Math.hypot(S.px - HX, S.py - HY) < 40) hint = 'SPACE at hut: ' + UPG[S.upg % 4] + ' (3 amber)';
+  else if (S.groyne > 0) hint = 'SPACE: place groyne (' + S.groyne + ' left)';
+  ctx.fillText(hint, 480, 494);
+  let obj = '';
+  if (S.state === 'play') {
+    const s = S.surge;
+    if (s && s.sT > S.nt) obj = 'SURGE FROM THE ' + DN[s.dir] + ' in ' + Math.ceil(s.sT - S.nt) + 's — dump sand in its path!';
+    else if (s) obj = 'HOLD THE LINE — dump sand on the gaps!';
+    else if (S.crabs.length) obj = 'CRABS ARE DIGGING AT THE HUT — LMB on them with the shovel!';
+    else if (S.started < cfg.surges) obj = 'Next surge in ' + Math.max(0, Math.ceil(S.nextSurge - 6 - S.nt)) + 's — dig amber, build dikes';
+    else obj = 'Almost dawn — hold on!';
+  }
+  ctx.fillStyle = '#ffd166'; ctx.font = 'bold 16px monospace';
+  ctx.fillText(obj, 480, 526);
+  if (S.state === 'dead') {
+    ctx.fillStyle = 'rgba(150,10,10,.35)'; ctx.fillRect(0, 0, CW, CH);
+    ctx.fillStyle = '#ffd0c6'; ctx.font = 'bold 34px monospace'; ctx.fillText(S.msg, CW / 2, CH / 2);
+  }
+  if (S.state === 'card') {
+    ctx.fillStyle = 'rgba(4,10,16,.72)'; ctx.fillRect(0, 0, CW, CH);
+    ctx.fillStyle = '#ffd166'; ctx.font = 'bold 34px monospace'; ctx.fillText(S.cardMsg, CW / 2, CH / 2);
+  }
+  ctx.textAlign = 'left';
+}
+function draw() {
+  const S = G;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#06121a'; ctx.fillRect(0, 0, CW, CH);
+  ctx.save();
+  if (S.shake > 0) ctx.translate((Math.random() - 0.5) * S.shake, (Math.random() - 0.5) * S.shake);
+  drawTerrain(); drawWater(); drawStakes(); drawHut(); drawAmber(); drawCrabs(); drawPlayer(); drawParts(); drawSurge();
+  ctx.restore();
+  drawHUD();
+}
+
+let AC = null, NB = null;
+const sfx = {
+  init() {
+    if (AC) return;
+    try {
+      AC = new (window.AudioContext || window.webkitAudioContext)();
+      NB = AC.createBuffer(1, AC.sampleRate * 0.5, AC.sampleRate);
+      const d = NB.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    } catch (e) { AC = null; }
+  },
+  noise(dur, f, type, vol) {
+    if (!AC) return;
+    const t = AC.currentTime, s = AC.createBufferSource(), fl = AC.createBiquadFilter(), g = AC.createGain();
+    s.buffer = NB; fl.type = type; fl.frequency.value = f;
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    s.connect(fl); fl.connect(g); g.connect(AC.destination);
+    s.start(t, Math.random() * 0.3, dur); s.stop(t + dur + 0.05);
+  },
+  tone(f0, f1, dur, vol, type) {
+    if (!AC) return;
+    const t = AC.currentTime, o = AC.createOscillator(), g = AC.createGain();
+    o.type = type; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g); g.connect(AC.destination); o.start(t); o.stop(t + dur + 0.05);
+  },
+  crunch(p) { this.noise(0.05, 900 + p * 1400, 'bandpass', 0.35); }, // pitch rises with bucket fill
+  dump() { this.noise(0.08, 400, 'lowpass', 0.3); },
+  amber() { this.tone(900, 1800, 0.25, 0.2, 'triangle'); },
+  siren() { this.tone(480, 900, 0.6, 0.12, 'sawtooth'); },
+  crash() { this.noise(0.7, 500, 'lowpass', 0.7); this.tone(120, 50, 0.5, 0.3, 'sine'); },
+  flip() { this.tone(300, 700, 0.12, 0.2, 'square'); },
+  hit() { this.noise(0.1, 2000, 'bandpass', 0.3); },
+  thud() { this.noise(0.12, 250, 'lowpass', 0.35); },
+  lose() { this.tone(300, 50, 0.9, 0.3, 'sawtooth'); },
+  win() { this.tone(400, 800, 0.4, 0.2, 'triangle'); }
+};
+
+addEventListener('keydown', e => {
+  const c = e.code;
+  keys[c] = true;
+  if (['Space', 'Enter', 'Escape'].includes(c)) e.preventDefault();
+  if (G.state === 'title') { if (c === 'Space' || c === 'Enter') beginPlay(); return; }
+  if (G.state === 'end') { if (c === 'KeyR') { $('end').classList.remove('on'); startGame(); } return; }
+  if (c === 'KeyP' || c === 'Escape') {
+    if (G.state === 'play') { G.state = 'pause'; $('pause').classList.add('on'); }
+    else if (G.state === 'pause') resume();
+    return;
+  }
+  if (c === 'Backquote' && G.state === 'play') skipStage();
+  if (c === 'Space' && !e.repeat && G.state === 'play') spaceAction();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; mouse.fill(0); });
+function locate(e) {
+  const r = cv.getBoundingClientRect();
+  G.mx = (e.clientX - r.left) * CW / r.width;
+  G.my = (e.clientY - r.top) * CH / r.height;
+}
+addEventListener('mousemove', locate);
+addEventListener('mousedown', e => {
+  locate(e);
+  if (G.state === 'title') { beginPlay(); return; }
+  if (G.state === 'pause') { resume(); return; }
+  if (e.button === 0 || e.button === 2) mouse[e.button] = 1;
+});
+addEventListener('mouseup', e => { mouse[e.button] = 0; });
+addEventListener('contextmenu', e => e.preventDefault());
+
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  try { update(dt); draw(); } catch (e) { console.error(e); }
+}
+
+G.tide = 2;
+genNight(0);
+flood();
+</script>
+</body>
+</html>

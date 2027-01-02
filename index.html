@@ -51,6 +51,7 @@ const ROUNDS={
 4:'Round 4: deeper concepts, combat, first-person',
 5:'Round 5: original mechanics as mini-campaigns (beginning → finale → ending)',
 6:'Round 6: deeper planning — detailed briefs with fun hypotheses, tuning numbers and feel checklists',
+9:'Round 9: popular genres with Asmongold\'s community (MMO raids, ARPG, soulslike, monster hunting, survival, extraction, survivors-like, arena PvP, horde shooter), each bent by a random seed',
 8:'Round 8: deeper planning, built on round 7 lessons — one verb that solves many situations, clear objectives, no softlocks',
 7:'Round 7: deeper planning again, built on the round 5–6 picks — one familiar physical feel with a twist'};
 // [folder, title, round, description, tags, extra links]
@@ -94,6 +95,16 @@ const G=[
 ['38-luna-23','Luna 23',6,'Low-gravity tether swinging on the Moon; right the tipped probe.',['3d'],[]],
 ['39-zid','Zid',6,'One earth wall: raise it to launch enemies, shove it to push them into the void.',['3d','fp','fav'],[]],
 ['40-tripwire','Tripwire',6,'Two drones (WASD + mouse) joined by a beam whose power depends on distance.',[],[]],
+['62-imitans','Imitans',9,'MMO raid boss: step into the telegraphs and steal them, then throw the attack back at the boss.',[],[]],
+['63-near-money','Near Money',9,'ARPG loot horde where your gold orbits you as armor and you fling it as your weapon.',[],[]],
+['64-proteus','Proteus',9,'Soulslike amoeba boss: sever its reaching pseudopods mid-strike and stomp the lumps before they rejoin.',['3d'],[]],
+['65-gurez','Gurez',9,'Monster hunt in a snowy valley: hammer slams loosen cornices to bury the beast in avalanches.',['3d'],[]],
+['66-sol','Söl',9,'Survival on an eroding island: one shovel digs sand (and amber) and builds dikes against storm tides.',[],[]],
+['67-ganymede','Ganymede',9,'Extraction shooter on an ice moon where air is your health, ammo, jetpack and loot.',[],[]],
+['68-burnsland','Burnsland',9,'Survivors-like where every kill leaves a gravestone wall; smash the graves for shrapnel chains.',[],[]],
+['69-ventec','Ventec',9,'Raid healer: attach a breathing hose to allies and keep the line clear of boss attacks.',[],[]],
+['70-faller','Faller',9,'Arena PvP duels on a model railway: hide behind the train and flip switches to run enemies over.',[],[]],
+['71-babbler','Babbler',9,'Horde shooter where call-in strikes are birdcalls whistled on the arrow keys, and whistling draws bugs.',[],[]],
 ['52-kuzushi','Kuzushi',8,'Judo brawl: grab charging attackers and redirect their momentum into each other or off the mat.',[],[]],
 ['53-whaleline','Whaleline',8,'Harpoon sea monsters, get towed, and swing your boat like a wrecking ball.',[],[]],
 ['54-gutter','Gutter',8,'Drag the borders of comic panels to crush goons and guide the hero to the last panel.',[],[]],
@@ -126,7 +137,7 @@ const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&qu
 function ok(g){const t=g[4];if(filter==='2d'&&t.includes('3d'))return false;if(!['all','2d'].includes(filter)&&!t.includes(filter))return false;return !q||(g[1]+' '+g[3]).toLowerCase().includes(q)}
 function render(){
   let h='';
-  for(const r of [8,7,6,5,4,3,2,1]){
+  for(const r of [9,8,7,6,5,4,3,2,1]){
     const gs=G.filter(g=>g[2]===r&&ok(g));if(!gs.length)continue;
     h+=`<h2>${esc(ROUNDS[r].split(':')[0])}</h2><p class="rnote">${esc(ROUNDS[r].split(': ')[1])}</p><div class="grid">`;
     for(const g of gs){

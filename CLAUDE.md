@@ -19,6 +19,7 @@ Goal: many cheap playable prototypes; user playtests and picks one to lock in.
 - Lessons: avoid pure maintenance/upkeep loops (chores); avoid copying a genre's template; precision demands must feel fair and meaningful (clear, readable targets); give the player choices with depth (risk/reward, positioning, combos) while keeping the entry instant.
 - Playtest picks (round 7): Tinea (best: one multipurpose verb — fold = dodge + drop + escape — so complex situations feel mastered and deaths feel fair), Splat (paint feel satisfying, loop underwhelming), Coupling (great set piece, unclear objective/motivation), Polarity (cool verb, softlock: lone enemy on a ledge unreachable), Tuba (feels powerful but shallow).
 - Round 7 lessons: one verb that solves many situations > one verb with one use; the concept must pay off in the moment-to-moment loop, not just on paper; always show the objective + stakes on screen; no softlocks — every enemy reachable/beatable with the core verb, plus a fallback (enemies come to you, stage timer); power fantasy needs depth: enemy types that each demand a different use of the verb.
+- Round 9 (user request): genres popular with Asmongold's community (research: MMOs WoW/FFXIV/Lost Ark/New World dominate his stream time, then ARPGs PoE/Diablo, soulslikes, Monster Hunter, survival, extraction, horde shooters), each bent by a seeded twist that changes how the core verb feels.
 - Mature/combat/violent themes are welcome. Three.js CDN pinned to 0.185.0 (matches local copy used for testing).
 
 - Round 5 brief style (user request): prototypes show an ORIGINAL core mechanic that could carry a full game, structured as a mini-campaign with a clear beginning and end (title, 4-5 stages each adding a twist, finale, ending screen).
@@ -90,3 +91,13 @@ Random Wikipedia titles: `curl -s -A game-jam-seed "https://en.wikipedia.org/w/a
 - 59-slick (3D FP) — spray oil slicks, surf them, ignite them.
 - 60-pit — mosh pit: dash on the beat through the crowd.
 - 61-gasp — lobe-finned fish lunging between pools as the tide moves.
+- 62-imitans — MMO raid: step into boss telegraphs to steal and recast them.
+- 63-near-money — ARPG: orbiting gold is armor and ammo.
+- 64-proteus (3D) — soulslike amoeba boss: sever pseudopods, stomp lumps.
+- 65-gurez (3D) — monster hunt: slams trigger avalanches that bury the beast.
+- 66-sol — survival: shovel-only island vs storm tides; digging = resources + weakness.
+- 67-ganymede — extraction shooter: air = HP + ammo + thrust + loot.
+- 68-burnsland — survivors-like: kills leave gravestone walls to smash.
+- 69-ventec — raid healer: physical breathing hose pinched by telegraphs.
+- 70-faller — arena PvP on a model railway; flip switches to run enemies over.
+- 71-babbler — horde shooter: call-ins are whistled birdcalls that attract bugs.
